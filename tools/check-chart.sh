@@ -342,6 +342,10 @@ check_content_filter() {
   found=$(value "$1" DaemonSet content-filter '.spec.updateStrategy.rollingUpdate | "maxSurge " + (.maxSurge | tostring) + ", maxUnavailable " + (.maxUnavailable | tostring)')
   # Kubernetes refuses maxSurge with its default for maxUnavailable, which is 1.
   same "content-filter: the update of its DaemonSet" "maxSurge 1, maxUnavailable 0" "${found}"
+  # With a name, Rspamd needs DNS at its start. If the lookup fails, it asks again only after about a minute, and each message gets a 4xx reply.
+  found=$(value "$1" DaemonSet content-filter '.spec.template.spec.containers[0].env[] | select(.name == "RSPAMD_SMTP_ACCESS") | .value')
+  # shellcheck disable=SC2016 # Kubernetes replaces this variable.
+  same "content-filter: the address of smtp-access" '$(SMTP_ACCESS_SERVICE_HOST):8080' "${found}"
 }
 
 # check_volume <file> <volume> <server> <claim>: this volume is a folder of this server, and only for this claim. The claim has the number of its pod.

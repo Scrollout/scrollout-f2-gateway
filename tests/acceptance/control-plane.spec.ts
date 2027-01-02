@@ -100,6 +100,10 @@ test("mail flows without the control plane, also after a restart of the mail pat
   void await Promise.all(mailPath.map(async (part) => {
     await restartPart(part);
   }));
+  // A new pod is ready up to about 1 second before the node sends connections to it. A sender tries again too.
+  await expect(async () => {
+    await expectDelivery(domain, "next-hop-1");
+  }).toPass({ timeout: 30_000 });
   await expectNormalMail();
 });
 

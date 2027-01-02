@@ -55,7 +55,8 @@ spec:
           image: {{ $image }}
           env:
             # Rspamd has its own resolver, and needs the complete name.
-            - { name: RSPAMD_SMTP_ACCESS, value: smtp-access.{{ .Release.Namespace }}.svc.cluster.local:8080 }
+            # Kubernetes sets the address of the Service. So Rspamd needs no DNS for the settings, also directly after the start of a server.
+            - { name: RSPAMD_SMTP_ACCESS, value: "$(SMTP_ACCESS_SERVICE_HOST):8080" }
             - { name: RSPAMD_MILTER_PORT, value: "11332" }
             # The only network that the filter treats as local.
             - { name: RSPAMD_POD_NETWORK, value: {{ .Values.networks.pods | quote }} }
