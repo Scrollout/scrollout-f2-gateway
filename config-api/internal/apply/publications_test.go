@@ -1,22 +1,27 @@
 package apply_test
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply"
+	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply/queries"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes/changestest"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database/databasetest"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/settings"
 	"github.com/Scrollout/scrollout-f2-shared/expect"
+	"github.com/Scrollout/scrollout-f2-shared/postgres"
 )
 
 // stores has one store for each service, each with its own login.
 type stores struct {
+	database                   *databasetest.Database
 	reader, worker             *apply.Store
 	changeReader, changeWriter *changes.Store
 }
@@ -26,7 +31,8 @@ func newStores(t *testing.T) stores {
 	opened := databasetest.New(t)
 	reader := opened.Open(t, databasetest.Reader)
 	return stores{
-		reader: expect.Must(apply.NewStore(reader)), worker: expect.Must(apply.NewStore(opened.Open(t, databasetest.Worker))),
+		database: opened,
+		reader:   expect.Must(apply.NewStore(reader)), worker: expect.Must(apply.NewStore(opened.Open(t, databasetest.Worker))),
 		changeReader: expect.Must(changes.NewStore(reader)), changeWriter: expect.Must(changes.NewStore(opened.Open(t, databasetest.Writer))),
 	}
 }
@@ -62,12 +68,18 @@ func (s stores) publish(t *testing.T) {
 	}
 }
 
-func (s stores) answer(t *testing.T, answer apply.Answer) apply.Results {
+// decide stores the reports of mail-1, mail-2, and so on, and gives the results that come from them.
+func (s stores) decide(t *testing.T, reports ...mailReport) apply.Results {
 	t.Helper()
-	results, err := s.worker.StoreAnswer(t.Context(), answer)
+	for i, report := range reports {
+		storeReport(t, s.database, mailServerName(i), report)
+	}
+	results, err := s.worker.StoreResults(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
+	slices.Sort(results.Applied)
+	slices.Sort(results.Failed)
 	return results
 }
 
@@ -97,13 +109,13 @@ func TestFailureNeedsTheConfirmation(t *testing.T) {
 	s := newStores(t)
 	first := s.save(t, "a.example", "h1", 0)
 	s.publish(t)
-	expect.Equal(t, "results", s.answer(t, apply.Answer{Used: first.Revision}).Applied, numbers(first))
+	expect.Equal(t, "results", s.decide(t, mailReport{current: first.Revision}).Applied, numbers(first))
 	refused := s.save(t, "a.example", "h2", first.Revision)
 	built := s.save(t, "b.example", "h1", 0)
 	s.publish(t)
 
-	refusal := map[settings.RevisionNumber]string{refused.Revision: "cannotStoreRevision"}
-	_ = s.answer(t, apply.Answer{Used: first.Revision, Refused: refusal})
+	refusal := refuse(refused.Revision)
+	_ = s.decide(t, mailReport{current: first.Revision, refused: refusal})
 	expect.Equal(t, "result before the confirmation", s.result(t, refused), "waiting")
 	expect.Equal(t, "values before the confirmation", s.hop(t, refused), "h2")
 	expect.Equal(t, "list", s.list(t), apply.PublishedList{
@@ -114,10 +126,10 @@ func TestFailureNeedsTheConfirmation(t *testing.T) {
 	})
 
 	// Also a server that uses the refused revision for a short time does not make it applied.
-	_ = s.answer(t, apply.Answer{Used: built.Revision, Removed: numbers(refused)})
+	_ = s.decide(t, mailReport{current: built.Revision, removed: numbers(refused)})
 	expect.Equal(t, "result after the confirmation", s.result(t, refused), "failedcannotStoreRevision")
 	expect.Equal(t, "result of a revision that is not yet removed", s.result(t, built), "waiting")
-	_ = s.answer(t, apply.Answer{Used: first.Revision, Removed: numbers(refused, built)})
+	_ = s.decide(t, mailReport{current: first.Revision, removed: numbers(refused, built)})
 	expect.Equal(t, "result of the later revision", s.result(t, built), "failedbaseRefused")
 	expect.Equal(t, "values in use", s.hop(t, refused), "h1")
 	expect.Equal(t, "domain of a failed addition", s.hop(t, built), "absent")
@@ -125,7 +137,7 @@ func TestFailureNeedsTheConfirmation(t *testing.T) {
 	// The tag is the last change that did not fail, so the person can save again.
 	again := s.save(t, "a.example", "h3", first.Revision)
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{Used: again.Revision})
+	_ = s.decide(t, mailReport{current: again.Revision})
 	expect.Equal(t, "result of the next change", s.result(t, again), "applied")
 }
 
@@ -135,14 +147,14 @@ func TestARevisionWithAFailedBaseIsNotInUse(t *testing.T) {
 	s := newStores(t)
 	first := s.save(t, "a.example", "h1", 0)
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{Used: first.Revision})
+	_ = s.decide(t, mailReport{current: first.Revision})
 	refused := s.save(t, "a.example", "h2", first.Revision)
 	built := s.save(t, "b.example", "h1", 0)
 	throughBuilt := s.save(t, "a.example", "h3", refused.Revision)
 	s.publish(t)
-	refusal := map[settings.RevisionNumber]string{refused.Revision: "cannotStoreRevision"}
-	_ = s.answer(t, apply.Answer{Used: first.Revision, Refused: refusal})
-	_ = s.answer(t, apply.Answer{Used: first.Revision, Removed: numbers(refused)})
+	refusal := refuse(refused.Revision)
+	_ = s.decide(t, mailReport{current: first.Revision, refused: refusal})
+	_ = s.decide(t, mailReport{current: first.Revision, removed: numbers(refused)})
 	expect.Equal(t, "result of the refused change", s.result(t, refused), "failedcannotStoreRevision")
 	expect.Equal(t, "result of the change that was built from it", s.result(t, built), "waiting")
 	expect.Equal(t, "result of the change that was built through another one", s.result(t, throughBuilt), "waiting")
@@ -164,17 +176,18 @@ func TestASaveWhileARefusedChangeStillWaits(t *testing.T) {
 	s := newStores(t)
 	first := s.save(t, "a.example", "h1", 0)
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{Used: first.Revision})
+	_ = s.decide(t, mailReport{current: first.Revision})
 	refused := s.save(t, "a.example", "h2", first.Revision)
 	built := s.save(t, "b.example", "h1", 0)
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{Used: first.Revision, Refused: map[settings.RevisionNumber]string{refused.Revision: "cannotStoreRevision"}})
-	_ = s.answer(t, apply.Answer{Used: first.Revision, Removed: numbers(refused)})
+	_ = s.decide(t, mailReport{current: first.Revision, refused: refuse(refused.Revision)})
+	_ = s.decide(t, mailReport{current: first.Revision, removed: numbers(refused)})
 
+	expect.Equal(t, "result of the refused change", s.result(t, refused), "failedcannotStoreRevision")
 	again := s.save(t, "a.example", "h4", first.Revision)
 	expect.Equal(t, "old values of the next change", again.Old, &first.New)
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{Used: again.Revision})
+	_ = s.decide(t, mailReport{current: again.Revision})
 	expect.Equal(t, "result of the next change before the confirmation", s.result(t, again), "waiting")
 	expect.Equal(t, "list", s.list(t), apply.PublishedList{
 		Current:       again.Revision,
@@ -182,7 +195,7 @@ func TestASaveWhileARefusedChangeStillWaits(t *testing.T) {
 		Revisions:     numbers(first, refused, built, again),
 		Refused:       numbers(refused, built),
 	})
-	results := s.answer(t, apply.Answer{Used: again.Revision, Removed: numbers(refused, built)})
+	results := s.decide(t, mailReport{current: again.Revision, removed: numbers(refused, built)})
 	expect.Equal(t, "results", results, apply.Results{Applied: numbers(again), Failed: numbers(built)})
 }
 
@@ -193,11 +206,95 @@ func TestNoUsableRevision(t *testing.T) {
 	refused := s.save(t, "a.example", "h1", 0)
 	built := s.save(t, "b.example", "h1", 0)
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{Refused: map[settings.RevisionNumber]string{refused.Revision: "cannotStoreRevision"}})
-	_ = s.answer(t, apply.Answer{Removed: numbers(refused)})
+	_ = s.decide(t, mailReport{refused: refuse(refused.Revision)})
+	_ = s.decide(t, mailReport{removed: numbers(refused)})
 	expect.Equal(t, "result of the later change", s.result(t, built), "waiting")
 	expect.Equal(t, "domain of the failed change", s.hop(t, refused), "absent")
 	expect.Equal(t, "domain of the later change", s.hop(t, built), "absent")
+}
+
+//go:embed testdata/refusals_by_server.sql
+var refusalsByServer string
+
+// Each server has its own refusal with its own reason (FR-011). The list still names the revision once.
+func TestTwoServersRefuseOneRevision(t *testing.T) {
+	t.Parallel()
+	s := newStores(t)
+	first := s.save(t, "a.example", "h1", 0)
+	s.publish(t)
+	_ = s.decide(t, mailReport{current: first.Revision}, mailReport{current: first.Revision})
+	refused := s.save(t, "a.example", "h2", first.Revision)
+	built := s.save(t, "b.example", "h1", 0)
+	s.publish(t)
+	reports := []mailReport{
+		{current: first.Revision, refused: refuse(refused.Revision)},
+		{current: first.Revision, refused: map[settings.RevisionNumber]string{refused.Revision: "invalidContent"}},
+	}
+	expect.Equal(t, "results", s.decide(t, reports...), apply.Results{Applied: numbers(), Failed: numbers(refused, built)})
+	expect.Equal(t, "results of the same reports", s.decide(t, reports...), apply.Results{Applied: numbers(), Failed: numbers()})
+	expect.NoError(t, s.database.Run(t.Context(), databasetest.Migration, refusalsByServer))
+	expect.Equal(t, "list", s.list(t), apply.PublishedList{
+		Current:       built.Revision,
+		NewestApplied: first.Revision,
+		Revisions:     numbers(first, refused, built),
+		Refused:       numbers(refused, built),
+	})
+}
+
+// A second server registers while a refused change waits for the only server. Nobody waits for a confirmation any more.
+// "failed" comes before "applied", so the next change gets its result in the same transaction.
+func TestAFailedChangeAndTheNextOneGetTheirResultsTogether(t *testing.T) {
+	t.Parallel()
+	s := newStores(t)
+	first := s.save(t, "a.example", "h1", 0)
+	s.publish(t)
+	_ = s.decide(t, mailReport{current: first.Revision})
+	refused := s.save(t, "a.example", "h2", first.Revision)
+	built := s.save(t, "b.example", "h1", 0)
+	s.publish(t)
+	_ = s.decide(t, mailReport{current: first.Revision, refused: refuse(refused.Revision), removed: numbers(refused)})
+	expect.Equal(t, "result of the refused change", s.result(t, refused), "failedcannotStoreRevision")
+	again := s.save(t, "a.example", "h4", first.Revision)
+	s.publish(t)
+	using := mailReport{current: again.Revision}
+	expect.Equal(t, "results with one server", s.decide(t, using), apply.Results{Applied: numbers(), Failed: numbers()})
+	expect.Equal(t, "results with two servers", s.decide(t, using, using), apply.Results{Applied: numbers(again), Failed: numbers(built)})
+}
+
+// A server with its mark sends its reports without the lock. So a refusal can arrive after the step that stores the refusals.
+func TestALateRefusalHoldsTheResultBack(t *testing.T) {
+	t.Parallel()
+	s := newStores(t)
+	refused := s.save(t, "a.example", "h1", 0)
+	next := s.save(t, "b.example", "h1", 0)
+	s.publish(t)
+	using := mailReport{current: next.Revision}
+	storeReport(t, s.database, "mail-1", using)
+	storeReport(t, s.database, "mail-2", mailReport{current: next.Revision, refused: refuse(refused.Revision)})
+	applied, err := database.Ask(t.Context(), s.database.Open(t, databasetest.Worker), func(ctx context.Context, sender *postgres.Sender) ([]int64, error) {
+		return queries.New(sender).StoreApplied(ctx)
+	})
+	expect.NoError(t, err)
+	expect.Equal(t, "number of applied changes", len(applied), 0)
+	expect.Equal(t, "results of the next round", s.decide(t, using), apply.Results{Applied: numbers(), Failed: numbers(refused, next)})
+}
+
+//go:embed testdata/old_refusal.sql
+var oldRefusal string
+
+// A refusal from before the reports has no server. Its change still gets its result.
+func TestARefusalWithoutAServerCounts(t *testing.T) {
+	t.Parallel()
+	s := newStores(t)
+	refused := s.save(t, "a.example", "h1", 0)
+	s.publish(t)
+	expect.NoError(t, s.database.Run(t.Context(), databasetest.Migration, oldRefusal))
+	_ = s.decide(t, mailReport{current: refused.Revision})
+	expect.Equal(t, "result before the confirmation", s.result(t, refused), "waiting")
+	_ = s.decide(t, mailReport{refused: map[settings.RevisionNumber]string{refused.Revision: "invalidContent"}})
+	expect.Equal(t, "refused on the list", s.list(t).Refused, numbers(refused))
+	_ = s.decide(t, mailReport{removed: numbers(refused)})
+	expect.Equal(t, "result after the confirmation", s.result(t, refused), "failedinvalidContent")
 }
 
 func TestLaterPublicationOfARefusedBase(t *testing.T) {
@@ -208,14 +305,14 @@ func TestLaterPublicationOfARefusedBase(t *testing.T) {
 	second := s.save(t, "a.example", "h2", first.Revision)
 	third := s.save(t, "a.example", "h3", second.Revision)
 	const reason = "invalidContent"
-	_ = s.answer(t, apply.Answer{Refused: map[settings.RevisionNumber]string{first.Revision: reason, second.Revision: reason}})
+	_ = s.decide(t, mailReport{refused: map[settings.RevisionNumber]string{first.Revision: reason, second.Revision: reason}})
 	expect.Equal(t, "refused before the publication", s.list(t).Refused, numbers(first))
 	s.publish(t)
-	_ = s.answer(t, apply.Answer{})
+	_ = s.decide(t, mailReport{})
 
-	answer := apply.Answer{Used: third.Revision, Removed: numbers(first, second, third)}
-	expect.Equal(t, "results", s.answer(t, answer), apply.Results{Applied: numbers(), Failed: numbers(first, second, third)})
-	expect.Equal(t, "results of the same answer", s.answer(t, answer), apply.Results{Applied: numbers(), Failed: numbers()})
+	report := mailReport{current: third.Revision, removed: numbers(first, second, third)}
+	expect.Equal(t, "results", s.decide(t, report), apply.Results{Applied: numbers(), Failed: numbers(first, second, third)})
+	expect.Equal(t, "results of the same report", s.decide(t, report), apply.Results{Applied: numbers(), Failed: numbers()})
 }
 
 func TestPublishedRevisions(t *testing.T) {
@@ -249,7 +346,7 @@ func TestAFaultIsNoAbsentRevision(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	first := s.add(t, "a.example")
-	s.round(t, apply.State{Current: first})
+	s.round(t, mailReport{current: first})
 	expect.NoError(t, s.database.Run(t.Context(), databasetest.Migration, noRevisions))
 	if _, err := s.publications.PublishedRevision(t.Context(), first); err == nil || errors.Is(err, database.ErrNotFound) {
 		t.Errorf("got the error %v, want a fault of the database", err)

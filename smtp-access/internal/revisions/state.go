@@ -1,16 +1,11 @@
 package revisions
 
 import (
-	"log/slog"
 	"maps"
-	"net/http"
 	"slices"
-
-	"github.com/Scrollout/scrollout-f2-gateway/smtp-access/internal/problem"
-	"github.com/Scrollout/scrollout-f2-shared/assert"
 )
 
-// State is the model RevisionState of contracts/published-revisions.tsp.
+// State is the part of the model ServerReport of contracts/server-reports.tsp that this package knows.
 type State struct {
 	Current Number            `json:"current,omitempty"`
 	Refused []RefusedRevision `json:"refused"`
@@ -41,19 +36,4 @@ func (r *Revisions) State() State {
 	}
 	slices.Sort(state.Removed)
 	return state
-}
-
-// Handler answers config-worker.
-func (r *Revisions) Handler(logger *slog.Logger) (http.Handler, error) {
-	if err := assert.Present("logger", logger); err != nil {
-		return nil, err
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /revisionState", func(w http.ResponseWriter, request *http.Request) {
-		problem.WriteJSON(logger, w, request, http.StatusOK, r.State())
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, request *http.Request) {
-		problem.Write(logger, w, request, problem.NotFound)
-	})
-	return mux, nil
 }

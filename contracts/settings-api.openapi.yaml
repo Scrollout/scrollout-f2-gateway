@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: Scrollout F2 settings API
-  version: 0.1.0
+  version: 0.2.0
   contact:
     name: Scrollout F2
     url: https://github.com/Scrollout/scrollout-f2-gateway
@@ -20,6 +20,8 @@ tags:
     description: Who changed what and when, and the result
   - name: domains
     description: Hosted domains with their values in use
+  - name: servers
+    description: Mail servers of the gateway, their registration and removal
   - name: users
     description: The caller
 paths:
@@ -91,7 +93,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         default:
-          description: Any other error, e.g. `503` while the store is away.
+          description: Any other error, for example `503` while the store is away.
           content:
             application/problem+json:
               schema:
@@ -147,7 +149,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         default:
-          description: Any other error, e.g. `503` while the store is away.
+          description: Any other error, for example `503` while the store is away.
           content:
             application/problem+json:
               schema:
@@ -191,7 +193,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         default:
-          description: Any other error, e.g. `503` while the store is away.
+          description: Any other error, for example `503` while the store is away.
           content:
             application/problem+json:
               schema:
@@ -221,7 +223,7 @@ paths:
                   - no-store
             ETag:
               required: true
-              description: Number of the revision that last changed these values and has not failed. A strong tag, e.g. `"1766757600000000"`.
+              description: Number of the revision that last changed these values and has not failed. A strong tag, for example `"1766757600000000"`.
               schema:
                 type: string
           content:
@@ -252,7 +254,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         default:
-          description: Any other error, e.g. `503` while the store is away.
+          description: Any other error, for example `503` while the store is away.
           content:
             application/problem+json:
               schema:
@@ -294,7 +296,7 @@ paths:
           headers:
             location:
               required: true
-              description: Address of the change, e.g. `/changes/1766757600000000`.
+              description: Address of the change, for example `/changes/1766757600000000`.
               schema:
                 $ref: '#/components/schemas/UriReference'
           content:
@@ -351,7 +353,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '422':
-          description: A value breaks a rule, has the wrong JSON type, e.g. the spam level `"high"`, or is missing. `errors` names each field. Nothing is stored.
+          description: A value breaks a rule, has the wrong JSON type, for example the spam level `"high"`, or is missing. `errors` names each field. Nothing is stored.
           content:
             application/problem+json:
               schema:
@@ -363,7 +365,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         default:
-          description: Any other error, e.g. `503` while the store is away.
+          description: Any other error, for example `503` while the store is away.
           content:
             application/problem+json:
               schema:
@@ -376,6 +378,260 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/DomainValues'
+  /serverAuditEntries:
+    get:
+      operationId: listServerAuditEntries
+      description: Registrations and removals, newest first.
+      parameters:
+        - name: server
+          in: query
+          required: false
+          description: Only entries of this server.
+          schema:
+            $ref: '#/components/schemas/ServerName'
+          explode: false
+        - name: pageSize
+          in: query
+          required: false
+          description: The highest number of entries in the answer.
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 100
+            default: 20
+          explode: false
+        - name: before
+          in: query
+          required: false
+          description: Only entries with a lower number.
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request succeeded.
+          headers:
+            cache-control:
+              required: true
+              schema:
+                type: string
+                enum:
+                  - no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerAuditEntryList'
+        '400':
+          description: The request is not valid HTTP or JSON, or has an unknown field. A known field of the body with a wrong value gets `422`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No valid token. Nothing is stored.
+          headers:
+            www-authenticate:
+              required: true
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The caller does not have the role Administrator. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Any other error, for example `503` while the store is away.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      tags:
+        - servers
+  /servers:
+    get:
+      operationId: listServers
+      description: All registered servers, sorted by name.
+      parameters: []
+      responses:
+        '200':
+          description: The request succeeded.
+          headers:
+            cache-control:
+              required: true
+              schema:
+                type: string
+                enum:
+                  - no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServerList'
+        '401':
+          description: No valid token. Nothing is stored.
+          headers:
+            www-authenticate:
+              required: true
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The caller does not have the role Administrator. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Any other error, for example `503` while the store is away.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      tags:
+        - servers
+  /servers/{server}:
+    get:
+      operationId: getServer
+      description: One registered server. `404` for a removed one.
+      parameters:
+        - name: server
+          in: path
+          required: true
+          description: Name of the server.
+          schema:
+            $ref: '#/components/schemas/ServerName'
+      responses:
+        '200':
+          description: The server.
+          headers:
+            cache-control:
+              required: true
+              schema:
+                type: string
+                enum:
+                  - no-store
+            ETag:
+              required: true
+              description: Number of the last report. A strong tag. Each new report changes it.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Server'
+        '401':
+          description: No valid token. Nothing is stored.
+          headers:
+            www-authenticate:
+              required: true
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The caller does not have the role Administrator. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: This resource does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Any other error, for example `503` while the store is away.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      tags:
+        - servers
+    delete:
+      operationId: deleteServer
+      description: |-
+        Remove a server that is switched off for good. A server that still runs registers again when it connects.
+
+        - Send `If-Match` with the `ETag` of the server. Without it: `428`. A list of tags, or `*`: `400`.
+        - The server sent a report since then: `412`.
+        - The server is already removed: `404`, and no second audit entry.
+      parameters:
+        - name: server
+          in: path
+          required: true
+          description: Name of the server.
+          schema:
+            $ref: '#/components/schemas/ServerName'
+        - name: if-match
+          in: header
+          required: false
+          description: The `ETag` of the server.
+          schema:
+            type: string
+      responses:
+        '204':
+          description: The server is not on the server list any more.
+        '400':
+          description: The request is not valid HTTP or JSON, or has an unknown field. A known field of the body with a wrong value gets `422`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: No valid token. Nothing is stored.
+          headers:
+            www-authenticate:
+              required: true
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The caller does not have the role Administrator. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: This resource does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '412':
+          description: The server sent a new report (`server-reported`). Nothing is removed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '428':
+          description: The request does not state its precondition. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Any other error, for example `503` while the store is away.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      tags:
+        - servers
   /users/me:
     get:
       operationId: getCurrentUser
@@ -413,7 +669,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         default:
-          description: Any other error, e.g. `503` while the store is away.
+          description: Any other error, for example `503` while the store is away.
           content:
             application/problem+json:
               schema:
@@ -443,6 +699,7 @@ components:
       type: string
       enum:
         - waiting
+        - appliedInPart
         - applied
         - failed
       description: A later version can add values. A client shows an unknown value as text.
@@ -478,7 +735,19 @@ components:
           $ref: '#/components/schemas/ApplyResult'
         reason:
           type: string
-          description: Fixed code, only with the result `failed`, e.g. `cannotStoreRevision`.
+          description: Fixed code of the first stored refusal, only with the result `failed`, for example `cannotStoreRevision`.
+        refusedBy:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServerName'
+          description: 'Only with the result `failed`: each server that refused the change before it failed. Absent for a change from before version 0.2.0.'
+        missingServers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServerName'
+          description: |-
+            Registered servers that did not confirm the change and did not refuse it, sorted by name.
+            Always with `appliedInPart`. With `waiting`, only from 60 seconds after the save on, and without the servers that use a newer revision.
         finishedAt:
           type: string
           format: date-time
@@ -587,7 +856,7 @@ components:
       description: |-
         Host name, IPv4 or IPv6 address with an optional port. IPv6 with a port needs brackets.
         The answer leaves out port 25.
-        The last label of a new host name is not a number, also not in hexadecimal form, e.g. `0x7f000001`. An answer can have such a name from before this rule.
+        The last label of a new host name is not a number, also not in hexadecimal form, for example `0x7f000001`. An answer can have such a name from before this rule.
       example: mail.a.example:2525
     Problem:
       type: object
@@ -603,7 +872,8 @@ components:
           pattern: ^https://github\.com/Scrollout/scrollout-f2-gateway/blob/main/docs/problems\.md#[a-z]+(-[a-z]+)*$
           description: |-
             Address of the description. It ends with one of: `unauthenticated`, `role-missing`, `not-found`, `malformed`, `invalid-values`,
-            `precondition-required`, `domain-changed`, `domain-exists`, `domains-not-in-revision`, `too-large`,
+            `precondition-required`, `domain-changed`, `domain-exists`, `domains-not-in-revision`, `report-outdated`,
+            `invalid-report`, `server-reported`, `too-large`,
             `unsupported-media-type`, `method-not-allowed`, `unavailable`, `internal`.
         title:
           type: string
@@ -627,6 +897,111 @@ components:
       type: string
       enum:
         - Administrator
+    Server:
+      type: object
+      required:
+        - name
+        - registeredAt
+        - reportedAt
+        - settings
+      properties:
+        name:
+          $ref: '#/components/schemas/ServerName'
+        registeredAt:
+          type: string
+          format: date-time
+        reportedAt:
+          type: string
+          format: date-time
+        settings:
+          $ref: '#/components/schemas/ServerSettings'
+        revision:
+          allOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+          description: Revision in use. Absent with the value `none`.
+      additionalProperties:
+        not: {}
+    ServerAuditEntry:
+      type: object
+      required:
+        - number
+        - type
+        - server
+        - occurredAt
+        - sourceAddress
+        - outcome
+      properties:
+        number:
+          type: integer
+          format: int64
+          description: Grows with each entry.
+        type:
+          $ref: '#/components/schemas/ServerEventType'
+        server:
+          $ref: '#/components/schemas/ServerName'
+        occurredAt:
+          type: string
+          format: date-time
+        sourceAddress:
+          type: string
+          description: |-
+            Address that opened the connection: of the server, or of the client that called this API.
+            For a removal on a page of the admin UI, it is the address of the admin UI. Its log has the address of the administrator.
+        outcome:
+          $ref: '#/components/schemas/ServerEventOutcome'
+        actor:
+          allOf:
+            - $ref: '#/components/schemas/Actor'
+          description: 'Only with `serverRemoved`: the administrator.'
+      additionalProperties:
+        not: {}
+      description: One audit entry. It never changes.
+    ServerAuditEntryList:
+      type: object
+      required:
+        - serverAuditEntries
+      properties:
+        serverAuditEntries:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServerAuditEntry'
+      additionalProperties:
+        not: {}
+    ServerEventOutcome:
+      type: string
+      enum:
+        - success
+    ServerEventType:
+      type: string
+      enum:
+        - serverRegistered
+        - serverRemoved
+    ServerList:
+      type: object
+      required:
+        - servers
+      properties:
+        servers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Server'
+      additionalProperties:
+        not: {}
+    ServerName:
+      type: string
+      minLength: 1
+      maxLength: 253
+      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+      description: 'Name of a mail server of the gateway: its Kubernetes node name, a DNS subdomain name in lower case (RFC 1123).'
+      example: mail-1
+    ServerSettings:
+      type: string
+      enum:
+        - newest
+        - older
+        - failed
+        - none
+      description: Settings that a server uses, from its last report. A later version can add values.
     SpamLevel:
       type: number
       enum:

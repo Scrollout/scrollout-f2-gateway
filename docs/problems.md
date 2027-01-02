@@ -50,9 +50,9 @@ One or more values are not permitted. Nothing is stored.
 
 **Status:** `428`
 
-The request does not state if it adds or changes a domain.
+The request does not state if it adds or changes a domain. For the report of a mail server, it does not state which report it replaces.
 
-**Solution:** To add a domain, send `If-None-Match: *`. To change one, send `If-Match` with its `ETag`.
+**Solution:** To add a domain, send `If-None-Match: *`. To change one, send `If-Match` with its `ETag`. The same rule applies to the first and to each next report.
 
 ## domain-changed
 
@@ -77,6 +77,28 @@ The domain to add exists. Nothing is stored.
 The question for the settings of a message has no recipient, more than one domain, or a domain that is not in the revision.
 
 **Solution:** Send only recipients of one domain of this revision.
+
+## report-outdated
+
+**Status:** `412`
+
+A newer report of this mail server, or its removal, is stored. Nothing of this report is stored.
+
+**Solution:** Ask for the number of the stored report, and send the current state with it in `If-Match`.
+
+## invalid-report
+
+**Status:** `422`
+
+The report of a mail server breaks a rule:
+
+- The name of the server, a reason, or the length of a list is not permitted.
+- A revision is not published.
+- `registered` is `true`, but the server is not registered.
+
+Nothing is stored.
+
+**Solution:** Correct the report. The field `detail` names the fault.
 
 ## too-large
 

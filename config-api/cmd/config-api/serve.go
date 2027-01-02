@@ -10,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"k8s.io/client-go/rest"
-
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/api"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database"
@@ -20,9 +18,8 @@ import (
 	"github.com/Scrollout/scrollout-f2-shared/platform"
 )
 
-func serveWorker(ctx context.Context, config *platform.Config, logger *slog.Logger, account func() (*rest.Config, error)) error {
-	healthAddress, statePort := config.Port("F2_HEALTH_PORT"), config.Port("F2_STATE_PORT")
-	namespace, set := config.Required("F2_NAMESPACE"), config.Required("F2_MAIL_SERVERS")
+func serveWorker(ctx context.Context, config *platform.Config, logger *slog.Logger) error {
+	healthAddress := config.Port("F2_HEALTH_PORT")
 	if err := config.Err(); err != nil {
 		return err
 	}
@@ -31,19 +28,11 @@ func serveWorker(ctx context.Context, config *platform.Config, logger *slog.Logg
 		return err
 	}
 	defer opened.Close()
-	kubernetes, err := account()
-	if err != nil {
-		return fmt.Errorf("account of this pod: %w", err)
-	}
-	client, err := newClient(kubernetes, namespace, set, strings.TrimPrefix(statePort, ":"))
-	if err != nil {
-		return err
-	}
 	publications, err := apply.NewStore(opened)
 	if err != nil {
 		return err
 	}
-	worker, err := apply.NewWorker(logger, publications, client)
+	worker, err := apply.NewWorker(logger, publications)
 	if err != nil {
 		return err
 	}
@@ -57,15 +46,6 @@ func serveWorker(ctx context.Context, config *platform.Config, logger *slog.Logg
 	return service.Run(ctx)
 }
 
-// newClient asks each mail server of this set for its state.
-func newClient(kubernetes *rest.Config, namespace, set, port string) (*apply.Client, error) {
-	pods, err := apply.NewPods(kubernetes, namespace, set, port)
-	if err != nil {
-		return nil, err
-	}
-	return apply.NewClient(pods)
-}
-
 // apiSettings are the settings of the process types read and write.
 type apiSettings struct {
 	healthAddress, settingsAddress string
@@ -74,7 +54,8 @@ type apiSettings struct {
 	// Only for read.
 	publishedAddress string
 	// Only for write.
-	gateway settings.Gateway
+	reportsAddress string
+	gateway        settings.Gateway
 }
 
 func readAPISettings(process processType, config *platform.Config) (apiSettings, error) {
@@ -94,6 +75,7 @@ func readAPISettings(process processType, config *platform.Config) (apiSettings,
 		found.publishedAddress = config.Port("F2_PUBLISHED_PORT")
 		return found, config.Err()
 	}
+	found.reportsAddress = config.Port("F2_REPORTS_PORT")
 	gateway, err := readGateway(config)
 	found.gateway = gateway
 	return found, errors.Join(config.Err(), err)
@@ -150,7 +132,11 @@ func addHandlers(service *platform.Service, certificate *platform.Certificate, p
 			return err
 		}
 		port.Handler = write
-		return service.Serve(port)
+		return errors.Join(
+			service.Serve(port),
+			service.Serve(platform.Port{
+				Address: found.reportsAddress, Sender: platform.ConnectionAddress, Handler: handlers.Reports(), Fail: handlers.Fault,
+			}))
 	}
 	return errors.Join(
 		service.Serve(port),

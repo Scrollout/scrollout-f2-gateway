@@ -24,11 +24,5 @@ func TestWrongParametersAreRefused(t *testing.T) {
 	}))
 	expect.RefuseAll(t, []expect.WrongCall{
 		{Function: "PublishedRevision", Parameter: "number", Call: func() error { _, err := q.PublishedRevision(t.Context(), -1); return err }},
-		{Function: "StoreRefusal", Parameter: "reason", Call: func() error {
-			_, err := q.StoreRefusal(t.Context(), queries.StoreRefusalParams{RevisionNumber: 1})
-			return err
-		}},
-		{Function: "StoreFailed", Parameter: "removed", Call: func() error { _, err := q.StoreFailed(t.Context(), []int64{1, 0}); return err }},
-		{Function: "StoreApplied", Parameter: "used", Call: func() error { _, err := q.StoreApplied(t.Context(), 0); return err }},
 	})
 }

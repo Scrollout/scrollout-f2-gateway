@@ -2,14 +2,14 @@ package apply_test
 
 import (
 	"context"
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes"
@@ -17,22 +17,55 @@ import (
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database/databasetest"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/settings"
 	"github.com/Scrollout/scrollout-f2-shared/expect"
+	"github.com/Scrollout/scrollout-f2-shared/postgres"
 )
 
-// servers gives fixed answers, or an error.
-type servers struct {
-	states []apply.State
-	err    error
+//go:embed testdata/report.sql
+var reportSQL string
+
+//go:embed testdata/removal.sql
+var removalSQL string
+
+// mailReport is what one mail server says about the published revisions. Each revision in it must be published.
+type mailReport struct {
+	// 0 if the server uses no revision yet.
+	current settings.RevisionNumber
+	refused map[settings.RevisionNumber]string
+	removed []settings.RevisionNumber
 }
 
-func (s *servers) States(context.Context) ([]apply.State, error) { return s.states, s.err }
+// mailServerName gives mail-1 for the first server.
+func mailServerName(index int) string { return fmt.Sprintf("mail-%d", index+1) }
+
+// storeReport replaces the last report of a server. An unknown or removed server is then registered.
+func storeReport(t *testing.T, opened *databasetest.Database, server string, report mailReport) {
+	t.Helper()
+	type refusal struct {
+		Revision settings.RevisionNumber `json:"revision"`
+		Reason   string                  `json:"reason"`
+	}
+	refusals := []refusal{}
+	for revision, reason := range report.refused {
+		refusals = append(refusals, refusal{revision, reason})
+	}
+	expect.NoError(t, opened.Run(t.Context(), databasetest.Migration, reportSQL, postgres.Values{
+		"name": server, "current": int64(report.current),
+		"refused": string(expect.Must(json.Marshal(refusals))),
+		"removed": string(expect.Must(json.Marshal(append([]settings.RevisionNumber{}, report.removed...)))),
+	}))
+}
+
+// removeServer does what the removal by an administrator does.
+func removeServer(t *testing.T, opened *databasetest.Database, server string) {
+	t.Helper()
+	expect.NoError(t, opened.Run(t.Context(), databasetest.Migration, removalSQL, postgres.Values{"name": server}))
+}
 
 type system struct {
 	database       *databasetest.Database
 	reader, writer *changes.Store
 	// publications reads what the mail servers can read.
 	publications *apply.Store
-	servers      *servers
 	worker       *apply.Worker
 }
 
@@ -41,11 +74,11 @@ func newSystem(t *testing.T) *system {
 	opened := databasetest.New(t)
 	reader := opened.Open(t, databasetest.Reader)
 	s := &system{
-		database: opened, servers: &servers{},
-		reader: expect.Must(changes.NewStore(reader)), publications: expect.Must(apply.NewStore(reader)),
+		database: opened,
+		reader:   expect.Must(changes.NewStore(reader)), publications: expect.Must(apply.NewStore(reader)),
 		writer: expect.Must(changes.NewStore(opened.Open(t, databasetest.Writer))),
 	}
-	s.worker = s.newWorker(t, s.servers)
+	s.worker = s.newWorker(t)
 	return s
 }
 
@@ -63,11 +96,33 @@ func (s *system) add(t *testing.T, name string) settings.RevisionNumber {
 	return change.Revision
 }
 
-// round lets the mail servers give these answers in the next round.
-func (s *system) round(t *testing.T, states ...apply.State) {
+// work does one round of the worker with the stored reports.
+func (s *system) work(t *testing.T) {
 	t.Helper()
-	s.servers.states, s.servers.err = states, nil
 	expect.NoError(t, s.worker.Round(t.Context()))
+}
+
+// report stores the reports of mail-1, mail-2, and so on. A server can name only a published revision, so the worker publishes first.
+func (s *system) report(t *testing.T, reports ...mailReport) {
+	t.Helper()
+	s.work(t)
+	for i, report := range reports {
+		storeReport(t, s.database, mailServerName(i), report)
+	}
+}
+
+// round lets the worker decide with these reports.
+func (s *system) round(t *testing.T, reports ...mailReport) {
+	t.Helper()
+	s.report(t, reports...)
+	s.work(t)
+}
+
+func (s *system) list(t *testing.T) apply.PublishedList {
+	t.Helper()
+	list, err := s.publications.PublishedList(t.Context())
+	expect.NoError(t, err)
+	return list
 }
 
 func (s *system) results(t *testing.T, revisions ...settings.RevisionNumber) string {
@@ -93,163 +148,279 @@ func TestAppliedNeedsEachServer(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	first := s.add(t, "a.example")
-	s.round(t, apply.State{}, apply.State{})
+	s.round(t, mailReport{}, mailReport{})
 	expect.Equal(t, "no server uses a revision", s.results(t, first), "waiting")
-	s.round(t, apply.State{Current: first}, apply.State{})
+	s.round(t, mailReport{current: first}, mailReport{})
 	expect.Equal(t, "only the first server uses it", s.results(t, first), "waiting")
-	s.round(t, apply.State{}, apply.State{Current: first})
+	s.round(t, mailReport{}, mailReport{current: first})
 	expect.Equal(t, "only the last server uses it", s.results(t, first), "waiting")
-	s.round(t, apply.State{Current: first}, apply.State{Current: first})
+	s.round(t, mailReport{current: first}, mailReport{current: first})
 	expect.Equal(t, "both servers use it", s.results(t, first), "applied")
 }
 
-func TestNoAnswerKeepsTheChangeWaiting(t *testing.T) {
+// Without a server, "each server uses it" would be true.
+func TestNoServerKeepsTheChangeWaiting(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	first := s.add(t, "a.example")
-	s.servers.err = errors.New("no answer")
-	if err := s.worker.Round(t.Context()); !errors.Is(err, s.servers.err) {
-		t.Errorf("Round = %v", err)
-	}
+	s.work(t)
+	s.work(t)
+	expect.Equal(t, "the revision is published", s.list(t).Current, first)
 	expect.Equal(t, "result", s.results(t, first), "waiting")
-	list, err := s.publications.PublishedList(t.Context())
-	expect.NoError(t, err)
-	expect.Equal(t, "the revision is published", list.Current, first)
-	s.round(t, apply.State{Current: first})
-	expect.Equal(t, "result after the answer", s.results(t, first), "applied")
-	s.servers.err = errors.New("nobody asks without a waiting change")
-	expect.NoError(t, s.worker.Round(t.Context()))
+	s.round(t, mailReport{current: first})
+	expect.Equal(t, "result after the first report", s.results(t, first), "applied")
 }
 
-// Each step of a failure, as in the model RefusedBase.
+func TestARevisionContainsEachOlderOne(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	one, two, three := s.add(t, "one.example"), s.add(t, "two.example"), s.add(t, "three.example")
+	s.round(t, mailReport{current: two})
+	expect.Equal(t, "the server never used the first one", s.results(t, one, three, two), "applied, waiting, applied")
+}
+
+// The next changes go to the connected servers while one server is away (FR-016).
+func TestAMissingServerStopsNoPublication(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	good := s.add(t, "good.example")
+	s.round(t, mailReport{current: good}, mailReport{current: good})
+	one := s.add(t, "one.example")
+	s.round(t, mailReport{current: one})
+	two := s.add(t, "two.example")
+	s.round(t, mailReport{current: two})
+	expect.Equal(t, "results without the second server", s.results(t, one, two), "waiting, waiting")
+	expect.Equal(t, "list", s.list(t), apply.PublishedList{
+		Current: two, NewestApplied: good, Revisions: []settings.RevisionNumber{good, one, two}, Refused: []settings.RevisionNumber{},
+	})
+	s.round(t, mailReport{current: two}, mailReport{current: two})
+	expect.Equal(t, "results after its return", s.results(t, one, two), "applied, applied")
+}
+
+// The list starts with the newest applied revision. So an older one is never "applied" while a server uses a newer one without this result (FR-017).
+func TestAnOlderChangeWaitsForTheNewerOne(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	one, two, three := s.add(t, "one.example"), s.add(t, "two.example"), s.add(t, "three.example")
+	ahead, behind := mailReport{current: three}, mailReport{current: two}
+	for order, reports := range map[string][]mailReport{"first": {ahead, behind}, "last": {behind, ahead}} {
+		s.round(t, reports...)
+		expect.Equal(t, "the "+order+" server uses the newest one", s.results(t, one, two, three), "waiting, waiting, waiting")
+	}
+	s.round(t, ahead, ahead)
+	expect.Equal(t, "both use the newest one", s.results(t, three), "applied")
+	expect.Equal(t, "the older ones", s.results(t, one, two), "applied, applied")
+}
+
+func TestAnOlderChangeWaitsWhileAServerUsesAFailedOne(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	one, two, bad := s.add(t, "one.example"), s.add(t, "two.example"), s.add(t, "bad.example")
+	refusing := mailReport{current: two, refused: refuse(bad)}
+	s.round(t, mailReport{current: bad}, refusing)
+	// One more round, because the failed change has its result now.
+	s.work(t)
+	expect.Equal(t, "a server still uses the failed one", s.results(t, one, two, bad), "waiting, waiting, failed cannotStoreRevision")
+	s.round(t, mailReport{current: two, removed: []settings.RevisionNumber{bad}}, refusing)
+	expect.Equal(t, "the server went back", s.results(t, one, bad, two), "applied, failed cannotStoreRevision, applied")
+}
+
+func TestARemovedServerNeverCounts(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	first := s.add(t, "a.example")
+	s.round(t, mailReport{current: first}, mailReport{})
+	expect.Equal(t, "before the removal", s.results(t, first), "waiting")
+	removeServer(t, s.database, "mail-2")
+	s.work(t)
+	expect.Equal(t, "after the removal", s.results(t, first), "applied")
+
+	second := s.add(t, "b.example")
+	s.report(t, mailReport{current: second}, mailReport{current: first, refused: refuse(second)})
+	removeServer(t, s.database, "mail-2")
+	s.work(t)
+	expect.Equal(t, "the removed server refused the change", s.results(t, second), "applied")
+
+	third := s.add(t, "c.example")
+	s.report(t, mailReport{current: third})
+	removeServer(t, s.database, "mail-1")
+	s.work(t)
+	expect.Equal(t, "no server is left", s.results(t, third), "waiting")
+}
+
+// Each step of a failure with one server, as in the model RefusedBase.
 func TestThreeWaitingChangesFailTogether(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	good := s.add(t, "good.example")
-	s.round(t, apply.State{Current: good})
+	s.round(t, mailReport{current: good})
 	one, two, three := s.add(t, "one.example"), s.add(t, "two.example"), s.add(t, "three.example")
 
-	s.round(t, apply.State{Current: good, Refused: refuse(one)})
+	s.round(t, mailReport{current: good, refused: refuse(one)})
 	expect.Equal(t, "after the refusal", s.results(t, one, two, three), "waiting, waiting, waiting")
-	list, err := s.publications.PublishedList(t.Context())
-	expect.NoError(t, err)
-	expect.Equal(t, "the list names all three", list.Refused, []settings.RevisionNumber{one, two, three})
+	expect.Equal(t, "the list names all three", s.list(t).Refused, []settings.RevisionNumber{one, two, three})
 
 	// The server forgot its refusal, e.g. through a restart, and still has the files.
-	s.round(t, apply.State{Current: three})
-	expect.Equal(t, "the server uses a refused revision", s.results(t, one, two, three), "waiting, waiting, waiting")
+	s.round(t, mailReport{current: three})
+	expect.Equal(t, "the server uses a refused revision", s.results(t, one, two, three),
+		"waiting, waiting, waiting")
 
 	removed := []settings.RevisionNumber{one, two, three}
-	complete, slow := apply.State{Current: good, Removed: removed}, apply.State{Current: good, Removed: removed[:1]}
-	for order, states := range map[string][]apply.State{"last": {complete, slow}, "first": {slow, complete}} {
-		s.round(t, states...)
-		expect.Equal(t, "the "+order+" server still has two of them", s.results(t, one, two, three), "failed cannotStoreRevision, waiting, waiting")
-	}
-	s.round(t, complete, complete)
+	s.round(t, mailReport{current: good, removed: removed[:1]})
+	expect.Equal(t, "the server still has two of them", s.results(t, one, two, three),
+		"failed cannotStoreRevision, waiting, waiting")
+	s.round(t, mailReport{current: good, removed: removed})
 	expect.Equal(t, "all are removed", s.results(t, one, two, three), "failed cannotStoreRevision, failed baseRefused, failed baseRefused")
 
 	next := s.add(t, "one.example")
-	s.round(t, apply.State{Current: next})
+	s.round(t, mailReport{current: next})
 	expect.Equal(t, "the next change works", s.results(t, next), "applied")
 }
 
+// With two servers, nobody waits for a confirmation: the refusing server can be away for a long time after its report (FR-011).
+func TestWithTwoServersARefusedChangeFailsAtOnce(t *testing.T) {
+	t.Parallel()
+	refusing := func(good, bad settings.RevisionNumber) mailReport {
+		return mailReport{current: good, refused: refuse(bad)}
+	}
+	using := func(newest settings.RevisionNumber) mailReport { return mailReport{current: newest} }
+	for _, order := range []string{"first", "last"} {
+		_ = t.Run("the "+order+" server refuses", func(t *testing.T) {
+			t.Parallel()
+			s := newSystem(t)
+			good := s.add(t, "good.example")
+			s.round(t, mailReport{current: good}, mailReport{current: good})
+			one, two, three := s.add(t, "one.example"), s.add(t, "two.example"), s.add(t, "three.example")
+			reports := []mailReport{refusing(good, two), using(three)}
+			if order == "last" {
+				reports[0], reports[1] = reports[1], reports[0]
+			}
+			s.round(t, reports...)
+			expect.Equal(t, "results", s.results(t, one, two, three), "waiting, failed cannotStoreRevision, failed baseRefused")
+			expect.Equal(t, "refused on the list", s.list(t).Refused, []settings.RevisionNumber{two, three})
+		})
+	}
+}
+
+// The number of servers at the time of the decision counts, not the one at the time of the refusal.
+func TestTheNumberOfServersChangesBeforeTheResult(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	good := s.add(t, "good.example")
+	s.round(t, mailReport{current: good})
+	one := s.add(t, "one.example")
+	refusing := mailReport{current: good, refused: refuse(one)}
+	s.round(t, refusing)
+	expect.Equal(t, "one server", s.results(t, one), "waiting")
+	s.round(t, refusing, mailReport{current: good})
+	expect.Equal(t, "a second one registered", s.results(t, one), "failed cannotStoreRevision")
+
+	two := s.add(t, "two.example")
+	refusing = mailReport{current: good, refused: refuse(two)}
+	s.report(t, refusing, mailReport{current: good})
+	removeServer(t, s.database, "mail-2")
+	s.work(t)
+	expect.Equal(t, "the second one is removed before the decision", s.results(t, two), "waiting")
+	s.round(t, mailReport{current: good, removed: []settings.RevisionNumber{one, two}})
+	expect.Equal(t, "the only server confirmed", s.results(t, two), "failed cannotStoreRevision")
+}
+
+func TestARefusalStaysAfterTheRemovalOfItsServer(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	good := s.add(t, "good.example")
+	s.round(t, mailReport{current: good})
+	bad := s.add(t, "bad.example")
+	s.round(t, mailReport{current: good, refused: refuse(bad), removed: []settings.RevisionNumber{}})
+	storeReport(t, s.database, "mail-1", mailReport{current: good, removed: []settings.RevisionNumber{bad}})
+	removeServer(t, s.database, "mail-1")
+	s.work(t)
+	expect.Equal(t, "no server", s.results(t, bad), "waiting")
+	storeReport(t, s.database, "mail-2", mailReport{current: bad})
+	s.work(t)
+	expect.Equal(t, "the new server uses it", s.results(t, bad), "waiting")
+	storeReport(t, s.database, "mail-2", mailReport{current: good, removed: []settings.RevisionNumber{bad}})
+	s.work(t)
+	expect.Equal(t, "the new server confirmed", s.results(t, bad), "failed cannotStoreRevision")
+}
+
+// A later report never changes "applied" or "failed" (FR-015).
+func TestAFinalResultStays(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t)
+	good := s.add(t, "good.example")
+	s.round(t, mailReport{current: good}, mailReport{current: good})
+	bad := s.add(t, "bad.example")
+	s.round(t, mailReport{current: good, refused: refuse(bad)}, mailReport{current: good})
+	const want = "applied, failed cannotStoreRevision"
+	expect.Equal(t, "results", s.results(t, good, bad), want)
+	before := s.changes(t, good, bad)
+	// A waiting change, so that the worker has work.
+	_ = s.add(t, "next.example")
+	s.round(t, mailReport{refused: refuse(good)}, mailReport{current: bad})
+	expect.Equal(t, "records after other reports", s.changes(t, good, bad), before)
+	expect.Equal(t, "refused on the list", s.list(t).Refused, []settings.RevisionNumber{bad})
+}
+
+//go:embed testdata/no_servers.sql
+var noServers string
+
+//go:embed testdata/servers_again.sql
+var serversAgain string
+
+// The worker publishes, and then cannot read the reports.
 func TestRunContinuesAfterAFault(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	first := s.add(t, "a.example")
+	s.report(t, mailReport{current: first})
+	expect.NoError(t, s.database.Run(t.Context(), databasetest.Migration, noServers))
 	ctx, stop := context.WithCancel(t.Context())
+	log, ended := &logged{}, make(chan error, 1)
+	worker := expect.Must(apply.NewWorker(slog.New(slog.NewTextHandler(log, nil)), s.publisher(t)))
+	go func() { ended <- worker.Run(ctx) }()
 	defer stop()
-	calls, log := 0, new(strings.Builder)
-	worker := expect.Must(apply.NewWorker(slog.New(slog.NewTextHandler(log, nil)), s.publisher(t), statesFunc(func() ([]apply.State, error) {
-		calls++
-		if calls == 1 {
-			return nil, errors.New("no answer")
-		}
-		stop()
-		return []apply.State{{Current: first}}, nil
-	})))
-	if err := worker.Run(ctx); !errors.Is(err, context.Canceled) || calls != 2 {
-		t.Errorf("Run = %v after %d calls", err, calls)
+	becomesTrue(t, "a failed round is in the log", func() bool { return strings.Contains(log.String(), "the round failed") })
+	expect.Equal(t, "result after the fault", s.results(t, first), "waiting")
+	expect.NoError(t, s.database.Run(t.Context(), databasetest.Migration, serversAgain))
+	becomesTrue(t, "the change is applied", func() bool { return s.results(t, first) == "applied" })
+	stop()
+	if err := <-ended; !errors.Is(err, context.Canceled) {
+		t.Errorf("Run = %v", err)
 	}
-	expect.Equal(t, "failed rounds in the log", strings.Count(log.String(), "the round failed"), 1)
 }
 
-type statesFunc func() ([]apply.State, error)
-
-func (f statesFunc) States(context.Context) ([]apply.State, error) { return f() }
-
-type addresses []string
-
-func (a addresses) Addresses(context.Context) ([]string, error) { return a, nil }
-
-func TestClientNeedsEachServer(t *testing.T) {
-	t.Parallel()
-	const state = `{"current":7,"refused":[],"removed":[]}`
-	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, state) }))
-	defer good.Close()
-	// Only its status says that the answer is wrong.
-	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = fmt.Fprint(w, state)
-	}))
-	defer broken.Close()
-	noJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprint(w, "<html>") }))
-	defer noJSON.Close()
-	// The connection ends before the announced end of the answer. What came is complete JSON.
-	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Length", "1000")
-		_, _ = fmt.Fprint(w, state)
-	}))
-	defer cut.Close()
-	for name, list := range map[string]addresses{
-		"no server": {}, "one with an error": {good.URL, broken.URL}, "one without JSON": {good.URL, noJSON.URL}, "one away": {good.URL, "http://127.0.0.1:1"},
-		"one with a cut answer": {good.URL, cut.URL},
-	} {
-		if states, err := expect.Must(apply.NewClient(list)).States(t.Context()); err == nil {
-			t.Errorf("%s: %v", name, slices.Clone(states))
+// becomesTrue ends the test if the condition is still false after 12 s.
+func becomesTrue(t *testing.T, what string, isTrue func() bool) {
+	t.Helper()
+	for end := time.Now().Add(12 * time.Second); !isTrue(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("after 12 s, this is still false: %s", what)
 		}
 	}
-	states, err := expect.Must(apply.NewClient(addresses{good.URL, good.URL})).States(t.Context())
-	expect.NoError(t, err)
-	expect.Equal(t, "states of two good servers", states, slices.Repeat([]apply.State{{
-		Current: 7, Refused: map[settings.RevisionNumber]string{}, Removed: []settings.RevisionNumber{},
-	}}, 2))
 }
 
 func TestTheLogHasEachResultOnce(t *testing.T) {
 	t.Parallel()
-	s := newSystem(t)
-	log := new(strings.Builder)
-	s.worker = expect.Must(apply.NewWorker(slog.New(slog.NewTextHandler(log, nil)), s.publisher(t), s.servers))
-	first := s.add(t, "a.example")
-	s.round(t, apply.State{Current: first})
-	next := s.add(t, "b.example")
-	refused := apply.State{Current: first, Refused: refuse(next), Removed: []settings.RevisionNumber{next}}
-	// More rounds without a new revision than with one.
-	for range 4 {
-		s.round(t, refused)
-	}
-	expect.Equal(t, "results", s.results(t, first, next), "applied, failed cannotStoreRevision")
-	for text, want := range map[string]int{"revisionsPublished": 2, "changeApplied": 1, "changeFailed": 1} {
-		expect.Equal(t, text+" in the log", strings.Count(log.String(), text), want)
-	}
-}
-
-type noServer struct{ calls int }
-
-func (n *noServer) Addresses(context.Context) ([]string, error) {
-	n.calls++
-	return nil, errors.New("away")
-}
-
-func TestFiveFaultsStopTheCalls(t *testing.T) {
-	t.Parallel()
-	finder := &noServer{}
-	client := expect.Must(apply.NewClient(finder))
-	for try := range 7 {
-		if _, err := client.States(t.Context()); err == nil {
-			t.Error("no error")
-		}
-		expect.Equal(t, "calls", finder.calls, min(try+1, 5))
+	for _, servers := range []int{1, 2} {
+		_ = t.Run(fmt.Sprintf("servers: %d", servers), func(t *testing.T) {
+			t.Parallel()
+			s := newSystem(t)
+			log := new(strings.Builder)
+			s.worker = expect.Must(apply.NewWorker(slog.New(slog.NewTextHandler(log, nil)), s.publisher(t)))
+			same := func(report mailReport) []mailReport { return []mailReport{report, report}[:servers] }
+			first := s.add(t, "a.example")
+			s.round(t, same(mailReport{current: first})...)
+			next := s.add(t, "b.example")
+			refused := mailReport{current: first, refused: refuse(next), removed: []settings.RevisionNumber{next}}
+			// More rounds without a new revision than with one.
+			for range 4 {
+				s.round(t, same(refused)...)
+			}
+			expect.Equal(t, "results", s.results(t, first, next), "applied, failed cannotStoreRevision")
+			for text, want := range map[string]int{"revisionsPublished": 2, "changeApplied": 1, "changeFailed": 1} {
+				expect.Equal(t, text+" in the log", strings.Count(log.String(), text), want)
+			}
+		})
 	}
 }

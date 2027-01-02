@@ -52,17 +52,18 @@ func IsRevision(parameter string, number RevisionNumber) error {
 // ApplyResult is the state of a change.
 type ApplyResult string
 
-// All states of a change. Only Waiting can still change.
+// All states of a change. Only Waiting and AppliedInPart can still change.
 const (
-	Waiting ApplyResult = "waiting"
-	Applied ApplyResult = "applied"
-	Failed  ApplyResult = "failed"
+	Waiting       ApplyResult = "waiting"
+	AppliedInPart ApplyResult = "appliedInPart"
+	Applied       ApplyResult = "applied"
+	Failed        ApplyResult = "failed"
 )
 
 // ParseApplyResult reads a stored result.
 func ParseApplyResult(text string) (ApplyResult, error) {
 	switch result := ApplyResult(text); result {
-	case Waiting, Applied, Failed:
+	case Waiting, AppliedInPart, Applied, Failed:
 		return result, nil
 	default:
 		return "", fmt.Errorf("%q is not an apply result", text)

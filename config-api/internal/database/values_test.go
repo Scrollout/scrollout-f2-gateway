@@ -15,6 +15,8 @@ func TestTheLimitOfEachType(t *testing.T) {
 		want  bool
 	}{
 		{nil, true},
+		{false, true},
+		{true, true},
 		{"", false},
 		{"a", true},
 		{[]byte{}, false},

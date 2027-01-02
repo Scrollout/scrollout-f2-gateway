@@ -139,6 +139,7 @@ type system struct {
 	log       *bytes.Buffer
 	settings  contract
 	published contract
+	reports   contract
 }
 
 type contract struct {
@@ -173,6 +174,8 @@ func newSystem(t *testing.T) *system {
 	writer := expect.Must(api.New(logger, writing, tokens, gateway))
 	s.settings = contract{loadRouter(t, "settings-api.openapi.yaml"), expect.Must(platform.Observe(logger, platform.ForwardedAddress, reader.Read(), reader.Fault)), expect.Must(platform.Observe(logger, platform.ForwardedAddress, expect.Must(writer.Write()), writer.Fault))}
 	s.published = contract{router: loadRouter(t, "published-revisions.openapi.yaml"), read: expect.Must(platform.Observe(logger, platform.ConnectionAddress, reader.Published(), reader.Fault))}
+	reports := expect.Must(platform.Observe(logger, platform.ConnectionAddress, writer.Reports(), writer.Fault))
+	s.reports = contract{loadRouter(t, "server-reports.openapi.yaml"), reports, reports}
 	return s
 }
 
@@ -259,6 +262,21 @@ func (s *system) as(t *testing.T, sent call) answer {
 	maps.Copy(header, sent.header)
 	sent.header = header
 	return s.settings.send(t, sent)
+}
+
+// decide sends the report of the only mail server. Then config-worker stores the results that come from it.
+func (s *system) decide(t *testing.T, report string) {
+	t.Helper()
+	const path = "/serverReports/mail-1"
+	sent := put(path, report, "If-None-Match", "*")
+	if known := s.reports.send(t, get(path)); known.status == http.StatusOK {
+		sent = put(path, report, "If-Match", known.header.Get("ETag"))
+	}
+	if got := s.reports.send(t, sent); got.status != http.StatusOK && got.status != http.StatusCreated {
+		t.Fatalf("report: %d %v", got.status, got.body)
+	}
+	_, err := s.worker.StoreResults(t.Context())
+	expect.NoError(t, err)
 }
 
 func wantAnswer(t *testing.T, name string, got answer, status int, problem string) {
