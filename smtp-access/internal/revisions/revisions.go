@@ -25,14 +25,17 @@ const (
 
 // Revisions has the revision in use and the copy. Run changes them, and any goroutine can read them.
 type Revisions struct {
-	logger *slog.Logger
-	folder *Folder
-	source Source
+	logger   *slog.Logger
+	folder   *Folder
+	source   Source
+	reporter Reporter
 	// The last content of current.json, and if its last write failed.
 	saved     []byte
 	saveFails bool
 	// After a start without usable settings, only a complete round tells which ones to use.
 	incomplete bool
+	// A round of this process was complete.
+	completed bool
 
 	// Only Run writes these fields, so it reads them without the lock.
 	mutex  sync.RWMutex
@@ -46,15 +49,22 @@ type Revisions struct {
 	old     map[Number]time.Time
 }
 
+// Reporter tells the control plane the state of this server.
+type Reporter interface {
+	// Report sends the state only if a report is due.
+	Report(ctx context.Context, state State) error
+}
+
 // Open loads the copy, so this server can work while the control plane is away.
-func Open(ctx context.Context, logger *slog.Logger, folder *Folder, source Source) (*Revisions, error) {
+func Open(ctx context.Context, logger *slog.Logger, folder *Folder, source Source, reporter Reporter) (*Revisions, error) {
 	if err := errors.Join(
 		assert.Present("logger", logger), assert.Present("folder", folder), assert.Present("source", source),
+		assert.Present("reporter", reporter),
 	); err != nil {
 		return nil, err
 	}
 	r := &Revisions{
-		logger: logger, folder: folder, source: source,
+		logger: logger, folder: folder, source: source, reporter: reporter,
 		loaded: map[Number]*Revision{}, files: map[Number]bool{}, refused: map[Number]Reason{},
 		marked: map[Number]bool{}, old: map[Number]time.Time{},
 	}
@@ -151,8 +161,18 @@ func (r *Revisions) Run(ctx context.Context) error {
 	}
 }
 
-// Round fetches the list and does each step that it asks for. A second round with the same list changes nothing.
+// Round follows the list, and then sends the report that is due, also after a fault. A second round with the same list changes no setting.
 func (r *Revisions) Round(ctx context.Context) error {
+	err := r.follow(ctx)
+	if r.active == 0 && !r.completed {
+		// Nobody knows yet if the list names a revision that this server can use.
+		return err
+	}
+	return errors.Join(err, r.reporter.Report(ctx, r.State()))
+}
+
+// follow fetches the list and does each step that it asks for.
+func (r *Revisions) follow(ctx context.Context) error {
 	list, err := r.source.List(ctx)
 	if err != nil {
 		return err
@@ -163,7 +183,7 @@ func (r *Revisions) Round(ctx context.Context) error {
 	if err == nil {
 		// Not earlier: a revision comes into use only after a try of each one in the list.
 		r.useNewest(ctx)
-		r.incomplete = false
+		r.incomplete, r.completed = false, true
 	}
 	if fault := r.checkState(); fault != nil {
 		// Mail continues with the settings in memory. The next round tries again.

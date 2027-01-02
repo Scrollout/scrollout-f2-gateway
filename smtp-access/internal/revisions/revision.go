@@ -79,7 +79,7 @@ func (r *Revision) Domain(name DomainName) (Domain, bool) {
 // Reason says why this server refused a revision.
 type Reason string
 
-// The reasons of contracts/published-revisions.tsp.
+// The reasons of contracts/server-reports.tsp.
 const (
 	UnknownFormat       Reason = "unknownFormat"
 	InvalidContent      Reason = "invalidContent"

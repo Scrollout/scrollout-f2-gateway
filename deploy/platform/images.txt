@@ -1,4 +1,5 @@
 # Platform programs that write a time in a wrong format. Each one gets an own image with a log filter, see log-filter/Dockerfile.
+# A release without a chart has its image in the file <release>.yaml, and "-" as the value of the chart.
 # image                       release                  value of the chart
 cert-manager-controller       cert-manager             image
 cert-manager-webhook          cert-manager             webhook.image
@@ -8,3 +9,4 @@ cert-manager-csi-driver       cert-manager-csi-driver  image
 csi-node-driver-registrar     cert-manager-csi-driver  nodeDriverRegistrarImage
 livenessprobe                 cert-manager-csi-driver  livenessProbeImage
 envoy-gateway                 envoy-gateway            deployment.envoyGateway.image
+k8s-dns-node-cache            node-local-dns           -

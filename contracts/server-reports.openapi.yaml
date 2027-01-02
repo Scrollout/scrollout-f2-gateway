@@ -1,0 +1,281 @@
+openapi: 3.0.0
+info:
+  title: Scrollout F2 server reports
+  version: 0.1.0
+  contact:
+    name: Scrollout F2
+    url: https://github.com/Scrollout/scrollout-f2-gateway
+  license:
+    name: MIT
+    url: https://github.com/Scrollout/scrollout-f2-gateway/blob/main/LICENSE
+  description: |-
+    Internal calls from `smtp-access` to `config-write`, port 8081. No proxy exposes them, and only `smtp-access` may call them.
+
+    - The control plane never opens a connection to a server.
+    - Each call takes and passes on `traceparent` and `tracestate` (W3C Trace Context).
+    - The mesh checks the caller by its workload identity (`AuthorizationPolicy`). A NetworkPolicy also limits it.
+tags:
+  - name: reports
+    description: Which revision each server uses, and the registration
+paths:
+  /serverReports/{server}:
+    get:
+      operationId: getServerReport
+      description: The number of the stored report. A server asks for it after its start, after a `412`, and after a lost answer.
+      parameters:
+        - name: server
+          in: path
+          required: true
+          description: Name of the server.
+          schema:
+            $ref: '#/components/schemas/ServerName'
+      responses:
+        '200':
+          description: The server is known.
+          headers:
+            ETag:
+              required: true
+              description: Number of the stored report, or of the removal.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportState'
+        '404':
+          description: This resource does not exist.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Any other error, for example `503` while the store is away.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      tags:
+        - reports
+    put:
+      operationId: putServerReport
+      description: |-
+        Store the current state of a server.
+
+        - Known server, also a removed one: send `If-Match` with the `ETag` of the last answer.
+        - Name that was never known: send `If-None-Match: *`.
+        - Neither: `428`. Both, or a list of tags, or `If-Match: *`: `400`.
+      parameters:
+        - name: server
+          in: path
+          required: true
+          description: Name of the server.
+          schema:
+            $ref: '#/components/schemas/ServerName'
+        - name: if-match
+          in: header
+          required: false
+          description: Number of the report that this one replaces.
+          schema:
+            type: string
+        - name: if-none-match
+          in: header
+          required: false
+          description: Only for a name that was never known.
+          schema:
+            type: string
+            enum:
+              - '*'
+      responses:
+        '200':
+          description: The report replaced the stored one.
+          headers:
+            ETag:
+              required: true
+              description: Number of this report. A strong tag. The next report names it in `If-Match`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportAnswer'
+        '201':
+          description: The server is new on the server list.
+          headers:
+            ETag:
+              required: true
+              description: Number of this report. A strong tag. The next report names it in `If-Match`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportAnswer'
+        '400':
+          description: The body is not correct JSON, a required field is absent, a field has a wrong type, or the headers are not one precondition. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '412':
+          description: A newer report or a removal is stored (`report-outdated`). Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          description: The body has more than 1 MiB. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '415':
+          description: The body is not `application/json`. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: The name or a reason breaks a rule, a revision is not published, or `registered` is `true` for a server that is not registered (`invalid-report`). Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '428':
+          description: The report does not say which stored report it replaces, or that it is the first one. Nothing is stored.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        default:
+          description: Any other error, for example `503` while the store is away.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      tags:
+        - reports
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServerReport'
+security:
+  - {}
+components:
+  schemas:
+    Problem:
+      type: object
+      required:
+        - type
+        - title
+        - status
+        - instance
+      properties:
+        type:
+          type: string
+          format: uri
+          pattern: ^https://github\.com/Scrollout/scrollout-f2-gateway/blob/main/docs/problems\.md#[a-z]+(-[a-z]+)*$
+          description: |-
+            Address of the description. It ends with one of: `unauthenticated`, `role-missing`, `not-found`, `malformed`, `invalid-values`,
+            `precondition-required`, `domain-changed`, `domain-exists`, `domains-not-in-revision`, `report-outdated`,
+            `invalid-report`, `server-reported`, `too-large`,
+            `unsupported-media-type`, `method-not-allowed`, `unavailable`, `internal`.
+        title:
+          type: string
+        status:
+          type: integer
+          format: int32
+        detail:
+          type: string
+        instance:
+          allOf:
+            - $ref: '#/components/schemas/UriReference'
+          description: E.g. `urn:trace:4bf92f3577b34da6a3ce929d0e0e4736`.
+      description: RFC 9457. No internal details. `instance` finds the log entry.
+    RefusalReason:
+      type: string
+      enum:
+        - unknownFormat
+        - invalidContent
+        - cannotStoreRevision
+        - baseRefused
+      description: A later version can add values. `config-write` accepts each value of 1 to 64 letters.
+    RefusedRevision:
+      type: object
+      required:
+        - revision
+        - reason
+      properties:
+        revision:
+          $ref: '#/components/schemas/RevisionNumber'
+        reason:
+          $ref: '#/components/schemas/RefusalReason'
+    ReportAnswer:
+      type: object
+      required:
+        - currentRefused
+      properties:
+        newestApplied:
+          allOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+          description: Absent before the first applied revision. A server registers only if its `current` is not lower.
+        currentRefused:
+          type: boolean
+          description: A server refused the `current` of this report. Then this server does not register with it. `false` without a `current`.
+    ReportState:
+      type: object
+      required:
+        - registered
+      properties:
+        registered:
+          type: boolean
+          description: '`false` after the removal of the server.'
+    RevisionNumber:
+      type: integer
+      format: int64
+      minimum: 1
+      description: 'Number of a revision: microseconds of the database clock.'
+      example: 1766757600000000
+    ServerName:
+      type: string
+      minLength: 1
+      maxLength: 253
+      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+      description: 'Name of a mail server of the gateway: its Kubernetes node name, a DNS subdomain name in lower case (RFC 1123).'
+      example: mail-1
+    ServerReport:
+      type: object
+      required:
+        - registered
+        - refused
+        - removed
+      properties:
+        registered:
+          type: boolean
+          description: The server has the mark of its registration on its disk. `false` asks for the registration.
+        current:
+          allOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+          description: Absent while the server has no settings that it can use, for example before the first revision.
+        refused:
+          type: array
+          items:
+            $ref: '#/components/schemas/RefusedRevision'
+          maxItems: 10000
+          description: Refused by this server, also before its last start. The newest applied revision is never in this list.
+        removed:
+          type: array
+          items:
+            $ref: '#/components/schemas/RevisionNumber'
+          maxItems: 10000
+          description: The `refused` revisions of the last fetched list. Empty while one of them is `current` or on the disk.
+      description: The complete state of one server at one time. It replaces the stored report. `config-write` ignores an unknown field and logs its name (`reportFieldIgnored`).
+    UriReference:
+      type: string
+      format: uri-reference
+      description: Absolute or relative address (RFC 3986).
+servers:
+  - url: http://config-write:8081
+    description: Cluster network
+    variables: {}

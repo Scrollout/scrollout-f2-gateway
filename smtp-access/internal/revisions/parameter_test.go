@@ -15,24 +15,21 @@ func TestWrongParametersAreRefused(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	folder := expect.Must(OpenFolder(t.TempDir()))
 	defer func() { expect.NoError(t, folder.Close()) }()
-	opened := func(logger *slog.Logger, folder *Folder, source Source) func() error {
-		return func() error { _, err := Open(t.Context(), logger, folder, source); return err }
+	opened := func(logger *slog.Logger, folder *Folder, source Source, reporter Reporter) func() error {
+		return func() error { _, err := Open(t.Context(), logger, folder, source, reporter); return err }
 	}
 	created := func(address string) func() error { return func() error { _, err := NewClient(address); return err } }
 	expect.RefuseAll(t, []expect.WrongCall{
 		{Function: "OpenFolder", Parameter: "name", Call: func() error { _, err := OpenFolder(""); return err }},
-		{Function: "Open", Parameter: "logger", Call: opened(nil, folder, newSource(1))},
-		{Function: "Open", Parameter: "folder", Call: opened(logger, nil, newSource(1))},
-		{Function: "Open", Parameter: "source", Call: opened(logger, folder, nil)},
-		{Function: "Open", Parameter: "source", Call: opened(logger, folder, (*Client)(nil))},
+		{Function: "Open", Parameter: "logger", Call: opened(nil, folder, newSource(1), noReports{})},
+		{Function: "Open", Parameter: "folder", Call: opened(logger, nil, newSource(1), noReports{})},
+		{Function: "Open", Parameter: "source", Call: opened(logger, folder, nil, noReports{})},
+		{Function: "Open", Parameter: "source", Call: opened(logger, folder, (*Client)(nil), noReports{})},
+		{Function: "Open", Parameter: "reporter", Call: opened(logger, folder, newSource(1), nil)},
 		{Function: "NewClient", Parameter: "address", Call: created("")},
 		{Function: "NewClient", Parameter: "address", Call: created("config-read:8081")},
 		{Function: "Revision", Parameter: "number", Call: func() error {
 			_, err := expect.Must(NewClient("http://127.0.0.1:1")).Revision(t.Context(), 0)
-			return err
-		}},
-		{Function: "Handler", Parameter: "logger", Call: func() error {
-			_, err := expect.Must(Open(t.Context(), logger, folder, newSource(1))).Handler(nil)
 			return err
 		}},
 	})

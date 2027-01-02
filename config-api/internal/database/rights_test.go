@@ -3,16 +3,22 @@ package database_test
 import (
 	_ "embed"
 	"errors"
+	"io/fs"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/Scrollout/scrollout-f2-gateway/config-api/db"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database/databasetest"
 	"github.com/Scrollout/scrollout-f2-shared/expect"
+	"github.com/Scrollout/scrollout-f2-shared/postgres"
+	"github.com/Scrollout/scrollout-f2-shared/postgrestest"
 )
 
 //go:embed testdata/state.sql
@@ -20,6 +26,18 @@ var state string
 
 //go:embed testdata/rights.sql
 var attempts string
+
+//go:embed testdata/servers.sql
+var servers string
+
+//go:embed testdata/updated.sql
+var updated string
+
+//go:embed testdata/newer_report.sql
+var newerReport string
+
+//go:embed testdata/late_report.sql
+var lateReport string
 
 const allowed = "allowed"
 
@@ -33,12 +51,9 @@ func errorCode(err error) string {
 	return err.Error()
 }
 
-func TestRightsOfTheRoles(t *testing.T) {
-	t.Parallel()
-	settings := databasetest.New(t)
-	if err := settings.Run(t.Context(), databasetest.Migration, state); err != nil {
-		t.Fatal(err)
-	}
+// tryEach runs each attempt of a test file as its own test, and gives their number.
+func tryEach(t *testing.T, settings *databasetest.Database, attempts string) int {
+	t.Helper()
 	parts := strings.Split(attempts, "\n-- attempt: ")[1:]
 	for _, part := range parts {
 		title, statements, _ := strings.Cut(part, "\n")
@@ -52,9 +67,52 @@ func TestRightsOfTheRoles(t *testing.T) {
 			}
 		})
 	}
-	if len(parts) < 80 {
-		t.Errorf("only %d attempts", len(parts))
+	return len(parts)
+}
+
+func TestRightsOfTheRoles(t *testing.T) {
+	t.Parallel()
+	settings := databasetest.New(t)
+	if err := settings.Run(t.Context(), databasetest.Migration, state+servers); err != nil {
+		t.Fatal(err)
 	}
+	if count := tryEach(t, settings, attempts); count < 160 {
+		t.Errorf("only %d attempts", count)
+	}
+}
+
+// A refusal from before the migration of the mail servers names no server.
+func TestTheUpdateKeepsARefusalWithoutAServer(t *testing.T) {
+	t.Parallel()
+	old := fstest.MapFS{}
+	for _, name := range []string{"00001_tables.sql", "00002_rights.sql", "00003_connect.sql"} {
+		old[name] = &fstest.MapFile{Data: expect.Must(fs.ReadFile(db.Files(), name))}
+	}
+	settings := &databasetest.Database{Database: postgrestest.New(t, databasetest.Migration, old)}
+	if err := settings.Run(t.Context(), databasetest.Migration, state); err != nil {
+		t.Fatal(err)
+	}
+	address := settings.Address(databasetest.Migration, settings.Name())
+	if err := postgres.Migrate(t.Context(), slog.New(slog.DiscardHandler), address, db.Files()); err != nil {
+		t.Fatal(err)
+	}
+	if count := tryEach(t, settings, updated); count < 5 {
+		t.Errorf("only %d attempts", count)
+	}
+}
+
+// A late report can wait for the row while a newer one changes it. The rule must then compare it with the newer number.
+func TestALateReportNeverReplacesANewerOneAtTheSameTime(t *testing.T) {
+	t.Parallel()
+	settings := databasetest.New(t)
+	if err := settings.Run(t.Context(), databasetest.Migration, state+servers); err != nil {
+		t.Fatal(err)
+	}
+	newer := make(chan error, 1)
+	go func() { newer <- settings.Run(t.Context(), databasetest.Writer, newerReport) }()
+	late := settings.Run(t.Context(), databasetest.Writer, lateReport)
+	expect.Equal(t, "newer report", errorCode(<-newer), allowed)
+	expect.Equal(t, "late report", errorCode(late), "42501")
 }
 
 // openings tries each role on one database. All other roles than the named ones get a refusal.

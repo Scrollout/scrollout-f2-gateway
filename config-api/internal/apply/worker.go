@@ -1,63 +1,44 @@
-// Package apply brings each stored change to the mail servers and stores its result.
+// Package apply gives each stored change to the mail servers, and stores its result.
 //
-// The order of its steps follows the models StatelessSettings and RefusedBase of the design:
-// a refusal is stored first, and becomes "failed" only after each mail server has removed the revision.
+// The mail servers report which revision they use and which ones they refused. The package decides only with these stored reports,
+// so it needs no connection to a mail server.
 package apply
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"slices"
 	"time"
 
-	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/settings"
 	"github.com/Scrollout/scrollout-f2-shared/assert"
 	"github.com/Scrollout/scrollout-f2-shared/platform"
 	"github.com/Scrollout/scrollout-f2-shared/wait"
 )
 
-// State is the answer of one mail server.
-type State struct {
-	// 0 if the server uses no revision yet.
-	Current settings.RevisionNumber
-	Refused map[settings.RevisionNumber]string
-	// Refused revisions that the server neither uses nor has on its disk.
-	Removed []settings.RevisionNumber
-}
-
-// MailServers asks each mail server that must take the settings. It returns an error if one of them does not answer.
-type MailServers interface {
-	States(ctx context.Context) ([]State, error)
-}
-
 // Worker does the same steps again and again. Each step has the same effect if it runs twice,
 // so the worker can stop at any time, and continues after its start.
 type Worker struct {
-	logger  *slog.Logger
-	store   *Store
-	servers MailServers
+	logger *slog.Logger
+	store  *Store
 }
 
 // NewWorker prepares a worker.
-func NewWorker(logger *slog.Logger, store *Store, servers MailServers) (*Worker, error) {
-	if err := errors.Join(
-		assert.Present("logger", logger), assert.Present("store", store), assert.Present("servers", servers),
-	); err != nil {
+func NewWorker(logger *slog.Logger, store *Store) (*Worker, error) {
+	if err := errors.Join(assert.Present("logger", logger), assert.Present("store", store)); err != nil {
 		return nil, err
 	}
-	return &Worker{logger: logger, store: store, servers: servers}, nil
+	return &Worker{logger: logger, store: store}, nil
 }
 
 // Run works until the context ends.
 func (w *Worker) Run(ctx context.Context) error {
-	backoff := wait.Backoff{First: 250 * time.Millisecond, Max: time.Second}
 	// interval is the time between two good rounds.
 	const interval = 500 * time.Millisecond
+	// Not longer than the normal time: after a fault, a change still gets its result within 5 s.
+	backoff := wait.Backoff{First: 250 * time.Millisecond, Max: interval}
 	for {
 		pause := interval
-		// Each round is one trace, also in the log of the mail servers.
+		// Each round is one trace.
 		round := platform.WithTrace(ctx, platform.NewTrace())
 		if err := w.Round(round); err != nil {
 			if ctx.Err() != nil {
@@ -74,7 +55,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 }
 
-// Round publishes new revisions, asks the mail servers and stores what they say.
+// Round publishes new revisions, and stores the results that come from the reports of the mail servers.
 func (w *Worker) Round(ctx context.Context) error {
 	published, err := w.store.Publish(ctx)
 	if err != nil {
@@ -87,11 +68,7 @@ func (w *Worker) Round(ctx context.Context) error {
 	if err != nil || len(waiting) == 0 {
 		return err
 	}
-	states, err := w.servers.States(ctx)
-	if err != nil {
-		return fmt.Errorf("ask the mail servers: %w", err)
-	}
-	results, err := w.store.StoreAnswer(ctx, combine(states))
+	results, err := w.store.StoreResults(ctx)
 	if err != nil {
 		return err
 	}
@@ -102,24 +79,4 @@ func (w *Worker) Round(ctx context.Context) error {
 		w.logger.WarnContext(ctx, "changeFailed", slog.String("revision", revision.String()))
 	}
 	return nil
-}
-
-// combine gives the answer of all mail servers together. The slowest one decides about "applied" and "failed".
-func combine(states []State) Answer {
-	answer := Answer{Refused: map[settings.RevisionNumber]string{}}
-	for i, state := range states {
-		if i == 0 {
-			answer.Used, answer.Removed = state.Current, slices.Clone(state.Removed)
-		}
-		answer.Used = min(answer.Used, state.Current)
-		answer.Removed = slices.DeleteFunc(answer.Removed, func(number settings.RevisionNumber) bool {
-			return !slices.Contains(state.Removed, number)
-		})
-		for number, reason := range state.Refused {
-			if _, known := answer.Refused[number]; !known {
-				answer.Refused[number] = reason
-			}
-		}
-	}
-	return answer
 }

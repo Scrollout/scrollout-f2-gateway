@@ -10,22 +10,23 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
-	"k8s.io/client-go/rest"
 
 	"github.com/Scrollout/scrollout-f2-shared/expect"
 )
 
-// site has correct settings for each process type.
+// site has correct settings for each process type. It also has a state port, which no process type reads: nothing listens there.
 type site struct {
 	settings map[string]string
 	client   *http.Client
@@ -39,9 +40,8 @@ func newSite(t *testing.T) site {
 		"F2_ISSUER": "https://127.0.0.1:1", "F2_AUDIENCE": "config-api", "F2_ROLE_CLAIM": "roles", "F2_ADMINISTRATOR_ROLE": "Administrator",
 		"F2_CERTIFICATE_FILE": filepath.Join(folder, "tls.crt"), "F2_KEY_FILE": filepath.Join(folder, "tls.key"),
 		"F2_GATEWAY_NAMES": "mx.gateway.example", "F2_GATEWAY_ADDRESSES": "192.0.2.10", "F2_CLUSTER_NETWORKS": "10.42.0.0/16",
-		"F2_NAMESPACE": "f2", "F2_MAIL_SERVERS": "smtp-access",
 	}
-	for _, name := range []string{"F2_HEALTH_PORT", "F2_SETTINGS_PORT", "F2_PUBLISHED_PORT", "F2_STATE_PORT"} {
+	for _, name := range []string{"F2_HEALTH_PORT", "F2_SETTINGS_PORT", "F2_PUBLISHED_PORT", "F2_REPORTS_PORT", "F2_STATE_PORT"} {
 		settings[name] = expect.FreePort(t)
 	}
 	return site{settings, &http.Client{Transport: &http.Transport{
@@ -61,6 +61,20 @@ func (s site) status(t *testing.T, method, scheme, port, path, token string) int
 	expect.NoError(t, err)
 	expect.NoError(t, response.Body.Close())
 	return response.StatusCode
+}
+
+// closed needs a refused connection at each port with these settings.
+func (s site) closed(t *testing.T, ports ...string) {
+	t.Helper()
+	for _, port := range ports {
+		connection, err := new(net.Dialer).DialContext(t.Context(), "tcp", "127.0.0.1:"+s.settings[port])
+		if err == nil {
+			_ = connection.Close()
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Errorf("%s: got %v, want a refused connection", port, err)
+		}
+	}
 }
 
 // provider is an identity provider that starts after the service.
@@ -134,12 +148,11 @@ func (j *journal) wait(t *testing.T, text string) {
 }
 
 // started runs the program and gives its exit code and its text for a person.
-func started(ctx context.Context, log io.Writer, settings map[string]string, account error, arguments ...string) (code int, errorOutput string) {
+func started(ctx context.Context, log io.Writer, settings map[string]string, arguments ...string) (code int, errorOutput string) {
 	var faults strings.Builder
 	code = program{
 		lookup: func(name string) (string, bool) { value, found := settings[name]; return value, found },
 		output: log, errorOutput: &faults,
-		account: func() (*rest.Config, error) { return &rest.Config{Host: "https://127.0.0.1:1"}, account },
 	}.start(ctx, arguments)
 	return code, faults.String()
 }
@@ -166,7 +179,29 @@ func (s site) checkSettings(t *testing.T, login *provider, own string, answer in
 	expect.Equal(t, other+" with the role", ask(other, administrator), http.StatusMethodNotAllowed)
 }
 
-// A service starts before PostgreSQL, Kubernetes and the identity provider. Until they are there, it says so to its callers.
+// checkReports needs the reports of the servers at their own port, and nowhere else. PostgreSQL stays away.
+func (s site) checkReports(t *testing.T, administrator string) {
+	t.Helper()
+	const report = "/serverReports/mail-1"
+	expect.Equal(t, "report at its own port", s.status(t, http.MethodGet, "http", "F2_REPORTS_PORT", report, ""), http.StatusServiceUnavailable)
+	// A path of the settings API without a token would get 401, and a wrong method 405. So this port does not know these paths.
+	for _, path := range []string{"/domains", "/domains/a.example", "/changes", "/publishedRevisions"} {
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			expect.Equal(t, method+" "+path+" at the port of the reports", s.status(t, method, "http", "F2_REPORTS_PORT", path, administrator), http.StatusNotFound)
+		}
+	}
+	s.checkNoReports(t, "https", "F2_SETTINGS_PORT", administrator)
+}
+
+// checkNoReports needs a port that does not know the reports, also for an administrator.
+func (s site) checkNoReports(t *testing.T, scheme, port, administrator string) {
+	t.Helper()
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		expect.Equal(t, method+" of a report at "+port, s.status(t, method, scheme, port, "/serverReports/mail-1", administrator), http.StatusNotFound)
+	}
+}
+
+// A service starts before PostgreSQL and the identity provider. Until they are there, it says so to its callers.
 func TestEachServiceStartsAlone(t *testing.T) {
 	t.Parallel()
 	for process, check := range map[string]func(*testing.T, site, *provider, *journal){
@@ -174,24 +209,36 @@ func TestEachServiceStartsAlone(t *testing.T) {
 			t.Helper()
 			expect.Equal(t, "list for the mail servers", s.status(t, http.MethodGet, "http", "F2_PUBLISHED_PORT", "/publishedRevisions", ""), http.StatusServiceUnavailable)
 			s.checkSettings(t, login, http.MethodGet, http.StatusServiceUnavailable, http.MethodPut)
+			administrator := login.token(t, "Administrator")
+			s.checkNoReports(t, "https", "F2_SETTINGS_PORT", administrator)
+			s.checkNoReports(t, "http", "F2_PUBLISHED_PORT", administrator)
+			s.closed(t, "F2_REPORTS_PORT", "F2_STATE_PORT")
 		},
 		"write": func(t *testing.T, s site, login *provider, _ *journal) {
 			t.Helper()
 			// The request has no If-Match, so its answer needs no PostgreSQL.
 			s.checkSettings(t, login, http.MethodPut, http.StatusPreconditionRequired, http.MethodGet)
+			s.checkReports(t, login.token(t, "Administrator"))
+			s.closed(t, "F2_PUBLISHED_PORT", "F2_STATE_PORT")
 		},
-		"worker": func(t *testing.T, _ site, _ *provider, log *journal) {
+		"worker": func(t *testing.T, s site, _ *provider, log *journal) {
 			t.Helper()
 			log.wait(t, `"msg":"the round failed and starts again"`)
+			s.closed(t, "F2_SETTINGS_PORT", "F2_PUBLISHED_PORT", "F2_REPORTS_PORT", "F2_STATE_PORT")
 		},
 	} {
 		_ = t.Run(process, func(t *testing.T) {
 			t.Parallel()
 			s, login, log := newSite(t), newProvider(t), &journal{}
 			s.settings["F2_ISSUER"] = login.URL
+			defer func() {
+				if t.Failed() {
+					t.Logf("log = %s", log)
+				}
+			}()
 			var faults string
 			expect.Running(t, s.settings["F2_HEALTH_PORT"], func(ctx context.Context) (code int) {
-				code, faults = started(ctx, log, s.settings, nil, process)
+				code, faults = started(ctx, log, s.settings, process)
 				return code
 			}, func() { check(t, s, login, log) })
 			expect.Equal(t, "text for a person", faults, "")
@@ -217,28 +264,27 @@ func TestAWrongStartNamesItsFault(t *testing.T) {
 	for name, test := range map[string]struct {
 		process  string
 		settings map[string]string
-		account  error
 		fault    string
 	}{
-		"migration, wrong setting":   {"migrate", with("F2_LOG_LEVEL", "x"), nil, "F2_LOG_LEVEL"},
-		"migration, end of the wait": {"migrate", good, nil, context.Canceled.Error()},
-		"worker, no port":            {"worker", with("F2_STATE_PORT", ""), nil, "F2_STATE_PORT"},
-		"worker, no account":         {"worker", good, errors.New("no account"), "no account"},
-		"worker, wrong namespace":    {"worker", with("F2_NAMESPACE", "a/b"), nil, "namespace"},
-		"read, wrong issuer":         {"read", with("F2_ISSUER", "login.example"), nil, "Issuer"},
-		"read, no certificate":       {"read", with("F2_KEY_FILE", "/absent"), nil, "/absent"},
-		"write, wrong address":       {"write", with("F2_GATEWAY_ADDRESSES", "a"), nil, "F2_GATEWAY_ADDRESSES"},
-		"write, wrong network":       {"write", with("F2_CLUSTER_NETWORKS", "192.0.2.1"), nil, "F2_CLUSTER_NETWORKS"},
+		"migration, wrong setting":   {"migrate", with("F2_LOG_LEVEL", "x"), "F2_LOG_LEVEL"},
+		"migration, end of the wait": {"migrate", good, context.Canceled.Error()},
+		"worker, no port":            {"worker", with("F2_HEALTH_PORT", ""), "F2_HEALTH_PORT"},
+		"read, wrong issuer":         {"read", with("F2_ISSUER", "login.example"), "Issuer"},
+		"read, no certificate":       {"read", with("F2_KEY_FILE", "/absent"), "/absent"},
+		"write, wrong address":       {"write", with("F2_GATEWAY_ADDRESSES", "a"), "F2_GATEWAY_ADDRESSES"},
+		"write, wrong network":       {"write", with("F2_CLUSTER_NETWORKS", "192.0.2.1"), "F2_CLUSTER_NETWORKS"},
+		"write, no reports port":     {"write", with("F2_REPORTS_PORT", ""), "F2_REPORTS_PORT"},
+		"write, wrong reports port":  {"write", with("F2_REPORTS_PORT", "65536"), "F2_REPORTS_PORT"},
 	} {
 		log := &journal{}
-		code, _ := started(ended, log, test.settings, test.account, test.process)
+		code, _ := started(ended, log, test.settings, test.process)
 		if output := log.String(); code != 1 || !strings.Contains(output, "ends with an error") || !strings.Contains(output, test.fault) {
 			t.Errorf("%s: exit code %d, log %s", name, code, output)
 		}
 	}
 	for _, arguments := range [][]string{nil, {"x"}, {"read", "write"}} {
 		log := &journal{}
-		if code, faults := started(ended, log, good, nil, arguments...); code != 1 || log.String() != "" || !strings.HasPrefix(faults, "config-api: ") {
+		if code, faults := started(ended, log, good, arguments...); code != 1 || log.String() != "" || !strings.HasPrefix(faults, "config-api: ") {
 			t.Errorf("%q: exit code %d, log %q, text %q", arguments, code, log, faults)
 		}
 	}

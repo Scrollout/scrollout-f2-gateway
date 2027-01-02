@@ -33,18 +33,21 @@ func (q *Queries) WaitingRevisions(ctx context.Context) ([]int64, error) {
 	return postgres.Many(ctx, q.sender, waitingRevisions, nil, pgx.RowTo[int64])
 }
 
-//go:embed store_refusal.sql
-var storeRefusal embed.FS
+//go:embed lock_results.sql
+var lockResults embed.FS
 
-// StoreRefusalParams is one refused revision.
-type StoreRefusalParams struct {
-	Reason         string
-	RevisionNumber int64
+// LockResults waits until no registration of a server runs. The lock ends with the transaction.
+func (q *Queries) LockResults(ctx context.Context) error {
+	_, err := q.sender.Execute(ctx, lockResults, nil)
+	return err
 }
 
-// StoreRefusal keeps the first reason for a revision without a result.
-func (q *Queries) StoreRefusal(ctx context.Context, refusal StoreRefusalParams) (int64, error) {
-	return q.sender.Execute(ctx, storeRefusal, postgres.Values{"reason": refusal.Reason, "revision_number": refusal.RevisionNumber})
+//go:embed store_refusals.sql
+var storeRefusals embed.FS
+
+// StoreRefusals keeps the first reason of each server for a revision without a result.
+func (q *Queries) StoreRefusals(ctx context.Context) (int64, error) {
+	return q.sender.Execute(ctx, storeRefusals, nil)
 }
 
 //go:embed store_refused_bases.sql
@@ -58,15 +61,15 @@ func (q *Queries) StoreRefusedBases(ctx context.Context) (int64, error) {
 //go:embed store_failed.sql
 var storeFailed embed.FS
 
-// StoreFailed gives the refused revisions that failed now, because each mail server removed them.
-func (q *Queries) StoreFailed(ctx context.Context, removed []int64) ([]int64, error) {
-	return postgres.Many(ctx, q.sender, storeFailed, postgres.Values{"removed": removed}, pgx.RowTo[int64])
+// StoreFailed gives the refused revisions that failed now.
+func (q *Queries) StoreFailed(ctx context.Context) ([]int64, error) {
+	return postgres.Many(ctx, q.sender, storeFailed, nil, pgx.RowTo[int64])
 }
 
 //go:embed store_applied.sql
 var storeApplied embed.FS
 
-// StoreApplied gives the revisions that each mail server uses now, up to this number.
-func (q *Queries) StoreApplied(ctx context.Context, used int64) ([]int64, error) {
-	return postgres.Many(ctx, q.sender, storeApplied, postgres.Values{"used": used}, pgx.RowTo[int64])
+// StoreApplied gives the revisions that each registered server uses now.
+func (q *Queries) StoreApplied(ctx context.Context) ([]int64, error) {
+	return postgres.Many(ctx, q.sender, storeApplied, nil, pgx.RowTo[int64])
 }

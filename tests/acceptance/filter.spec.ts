@@ -436,7 +436,7 @@ const signs = {
 
 test("only the pod network is local in the filter", async () => {
   // Rspamd merges its defaults into some settings, so this reads the result of the merge.
-  const output = await kubectl(["exec", "deployment/content-filter", "--", "rspamadm", "configdump", "--json", "options"]);
+  const output = await kubectl(["exec", "daemonset/content-filter", "--", "rspamadm", "configdump", "--json", "options"]);
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- format of rspamadm.
   const options = JSON.parse(output.slice(output.indexOf("{"))) as { readonly local_addrs: unknown };
   expect(options.local_addrs).toEqual([system.podNetwork]);

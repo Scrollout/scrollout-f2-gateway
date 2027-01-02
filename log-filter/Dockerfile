@@ -47,3 +47,8 @@ COPY --from=build /out/log-filter /log-filter/envoy-gateway
 ENV PATH=/log-filter:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ENV LOG_FILTER_PROGRAM=/usr/local/bin/envoy-gateway
 ENTRYPOINT ["/log-filter/envoy-gateway"]
+
+FROM registry.k8s.io/dns/k8s-dns-node-cache:1.26.8@sha256:bc6e64e2c85956af2fcc0aa720086410d41b4f31f378c9a92646fecc85cd4739 AS k8s-dns-node-cache
+COPY --from=build /out/log-filter /log-filter
+ENV LOG_FILTER_PROGRAM=/node-cache
+ENTRYPOINT ["/log-filter"]

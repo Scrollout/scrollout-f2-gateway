@@ -17,7 +17,21 @@ export const system = {
 export type TestClient = "client-1" | "client-2";
 
 /** Containers of deploy/local/compose.yaml. */
-export type Container = TestClient | "node" | "next-hop-1" | "next-hop-2" | "next-hop-plain" | "outside-mail";
+export type Container = TestClient | "node" | "node-2" | "next-hop-1" | "next-hop-2" | "next-hop-plain" | "outside-mail";
+
+interface ServerPlace {
+  readonly container: Container;
+  readonly mailAddress: string;
+  readonly adminAddress: string;
+}
+
+/** The mail servers that deploy/local/ can start, by their Kubernetes names. The first one also has the control plane. */
+export const servers = {
+  f2: { container: "node", mailAddress: system.mailAddress, adminAddress: system.adminAddress },
+  "f2-2": { container: "node-2", mailAddress: "172.30.25.11", adminAddress: "172.30.43.11" },
+} as const satisfies Readonly<Record<string, ServerPlace>>;
+export type Server = keyof typeof servers;
+export const serverNames = ["f2", "f2-2"] as const satisfies readonly Server[];
 
 /** Parts of F2 that a test can stop, freeze or restart. */
 export type Part =
@@ -77,23 +91,38 @@ export async function runIn(
   return await run("docker", ["exec", "--interactive", `f2-${container}-1`, ...command], options);
 }
 
+/** Runs a program on a mail server. */
+export async function runOn(server: Server, command: readonly string[], options: RunOptions = {}): Promise<string> {
+  return await runIn(servers[server].container, command, options);
+}
+
+/** The mail servers of this local system: those that run, or also those that are switched off. */
+export async function presentServers(state: "running" | "all"): Promise<Server[]> {
+  const output = await run("docker", ["ps", ...(state === "all" ? ["--all"] : []), "--format", "{{.Names}}"]);
+  const containers = new Set(output.split("\n"));
+  return serverNames.filter((name) => containers.has(`f2-${servers[name].container}-1`));
+}
+
 export async function kubectl(args: readonly string[], options: RunOptions = {}): Promise<string> {
   return await run("kubectl", ["--namespace", "f2", ...args], options);
 }
 
 function workload(part: Part): string {
+  if (part === "content-filter") {
+    return "daemonset/content-filter";
+  }
   const statefulParts: ReadonlySet<Part> = new Set<Part>(["mta-in", "smtp-access", "postgresql"]);
   return `${statefulParts.has(part) ? "statefulset" : "deployment"}/${part}`;
 }
 
-/** Copies of the logs of F2 on the node. The part `logs` reads them. */
+/** Copies of the logs of F2 on each server. The part `logs` reads them. */
 export const keptLogs = "/var/log/f2-kept";
 
 /**
  * Kubernetes deletes the logs of a pod with the pod. A second link keeps each file, also what the pod writes after this.
  * The name of the link has the file number, so that a file has only one link after a change of its name.
  */
-async function keepLogs(): Promise<void> {
+export async function keepLogs(): Promise<void> {
   const script = `
     mkdir -p ${keptLogs}
     for file in /var/log/pods/f2_*/*/*; do
@@ -104,23 +133,36 @@ async function keepLogs(): Promise<void> {
       # The file is already there, or Kubernetes changed its name in this moment. Else it is a fault.
       ln "$file" "$link" 2>/dev/null || [ -e "$link" ] || [ ! -e "$file" ] || exit 1
     done`;
-  void await runIn("node", ["sh", "-c", script]);
+  void await Promise.all((await presentServers("running")).map(async (server) => await runOn(server, ["sh", "-c", script])));
 }
 
-/** Stops a part and waits until its pod is gone. */
+/** Sets how many pods a part has: none, or its normal number. */
+async function setRunning(part: Part, isRunning: boolean): Promise<void> {
+  if (part === "content-filter") {
+    // A DaemonSet has no number of pods. With a label that no server has, Kubernetes removes all of them.
+    const nodeSelector = { "f2-test-stopped": isRunning ? null : "true" };
+    void await kubectl(["patch", workload(part), "--patch", JSON.stringify({ spec: { template: { spec: { nodeSelector } } } })]);
+    return;
+  }
+  const isOnEachServer = part === "mta-in" || part === "smtp-access";
+  const normal = isOnEachServer ? (await presentServers("all")).length : 1;
+  void await kubectl(["scale", workload(part), `--replicas=${isRunning ? normal : 0}`]);
+}
+
+/** Stops a part on each server and waits until its pods are gone. */
 export async function stopPart(part: Part): Promise<void> {
   await keepLogs();
-  void await kubectl(["scale", workload(part), "--replicas=0"]);
+  await setRunning(part, false);
   void await kubectl(["wait", "--for=delete", "pod", "--selector", `app=${part}`, "--timeout=60s"], { timeout: 70_000 });
 }
 
-/** Starts a part and waits until it is ready. */
+/** Starts a part on each server and waits until it is ready. */
 export async function startPart(part: Part): Promise<void> {
-  void await kubectl(["scale", workload(part), "--replicas=1"]);
+  await setRunning(part, true);
   await waitForPart(part);
 }
 
-/** Replaces the pod of a part and waits until the new one is ready. */
+/** Replaces the pod of a part on each server and waits until the new ones are ready. */
 export async function restartPart(part: Part): Promise<void> {
   await keepLogs();
   void await kubectl(["rollout", "restart", workload(part)]);
@@ -148,51 +190,53 @@ export async function startControlPlane(): Promise<void> {
 
 /** Options of kubectl for the pods of a part or a proxy. */
 function podsOf(owner: Part | Proxy): string[] {
-  if (owner === "mail-proxy" || owner === "admin-proxy") {
-    const gateway = owner.replace("-proxy", "");
-    return ["--namespace", "envoy-gateway-system", "--selector", `gateway.envoyproxy.io/owning-gateway-name=${gateway}`];
-  }
-  return ["--selector", `app=${owner}`];
+  const gateway = "gateway.envoyproxy.io/owning-gateway-name";
+  // Each mail server has its own Gateway. The only other one is for the admin network.
+  const proxies: Partial<Record<Part | Proxy, string>> = { "mail-proxy": `${gateway},${gateway}!=admin`, "admin-proxy": `${gateway}=admin` };
+  const proxy = proxies[owner];
+  return proxy === undefined ? ["--selector", `app=${owner}`] : ["--namespace", "envoy-gateway-system", "--selector", proxy];
 }
 
-/** Process IDs of a part or a proxy on the node. */
-async function processesOf(owner: Part | Proxy): Promise<string[]> {
-  const ids = await kubectl([
-    "get",
-    "pods",
-    ...podsOf(owner),
-    "--output",
-    "jsonpath={.items[*].metadata.uid}",
-  ]);
-  const patterns = ids
-    .split(" ")
-    .filter((id) => id !== "")
-    .map((id) => id.replaceAll("-", "[-_]"));
+/** IDs of the pods of a part or a proxy on one server. */
+async function podIdsOf(owner: Part | Proxy, server: Server): Promise<string[]> {
+  const place = ["--field-selector", `spec.nodeName=${server}`];
+  const ids = await kubectl(["get", "pods", ...podsOf(owner), ...place, "--output", "jsonpath={.items[*].metadata.uid}"]);
+  return ids.split(" ").filter((id) => id !== "");
+}
+
+/** Process IDs of a part or a proxy on one server. */
+async function processesOf(owner: Part | Proxy, server: Server): Promise<string[]> {
+  const patterns = (await podIdsOf(owner, server)).map((id) => id.replaceAll("-", "[-_]"));
   if (patterns.length === 0) {
-    throw new Error(`${owner} has no pod`);
+    throw new Error(`${owner} has no pod on ${server}`);
   }
   const script = `grep -lE '${patterns.join("|")}' /proc/[0-9]*/cgroup 2>/dev/null | cut -d/ -f3`;
-  const output = await runIn("node", ["sh", "-c", script]);
+  const output = await runOn(server, ["sh", "-c", script]);
   return output.split("\n").filter((id) => id !== "");
 }
 
-/** Runs a program of the node in the network of a part or a proxy. For the mesh and the NetworkPolicies, the part itself calls. */
-export async function runInNetworkOf(owner: Part | Proxy, command: readonly string[]): Promise<string> {
-  const [process] = await processesOf(owner);
-  if (process === undefined) {
-    throw new Error(`${owner} has no process`);
+/** Runs a program of a server in the network of its part or proxy. For the mesh and the NetworkPolicies, the part itself calls. */
+export async function runInNetworkOf(owner: Part | Proxy, command: readonly string[], server: Server = "f2"): Promise<string> {
+  const { length } = await podIdsOf(owner, server);
+  // With a second mail proxy, the one of another server would also run here.
+  if (length !== 1) {
+    throw new Error(`${owner} has ${length} pods on ${server}, not one`);
   }
-  return await runIn("node", ["nsenter", `--net=/proc/${process}/ns/net`, ...command]);
+  const [process] = await processesOf(owner, server);
+  if (process === undefined) {
+    throw new Error(`${owner} has no process on ${server}`);
+  }
+  return await runOn(server, ["nsenter", `--net=/proc/${process}/ns/net`, ...command]);
 }
 
-/** Freezes each process of a part: it keeps its connections, but answers nothing. */
-export async function freezePart(part: Part): Promise<void> {
-  void await runIn("node", ["kill", "-STOP", ...(await processesOf(part))]);
+/** Freezes each process of a part on one server: it keeps its connections, but answers nothing. */
+export async function freezePart(part: Part, server: Server = "f2"): Promise<void> {
+  void await runOn(server, ["kill", "-STOP", ...(await processesOf(part, server))]);
 }
 
 /** Ends the freeze. A process that Kubernetes replaced in the meantime is not frozen. */
-export async function thawPart(part: Part): Promise<void> {
-  void await runIn("node", ["kill", "-CONT", ...(await processesOf(part))]);
+export async function thawPart(part: Part, server: Server = "f2"): Promise<void> {
+  void await runOn(server, ["kill", "-CONT", ...(await processesOf(part, server))]);
 }
 
 /** Stops a test server outside F2. */
@@ -237,12 +281,12 @@ export async function waitForNewStart(part: Part, before: string): Promise<void>
   await waitForPart(part);
 }
 
-/** Ends each process of a part at once, as a crash does. Kubernetes then starts its containers again. */
-export async function crashPart(part: Part): Promise<void> {
+/** Ends each process of a part on one server at once, as a crash does. Kubernetes then starts its containers again. */
+export async function crashPart(part: Part, server: Server = "f2"): Promise<void> {
   await keepLogs();
   const before = await startTimes(part);
   // Some processes end with their parent, before their turn.
-  void await runIn("node", ["sh", "-c", 'kill -KILL "$@" 2>/dev/null || true', "sh", ...(await processesOf(part))]);
+  void await runOn(server, ["sh", "-c", 'kill -KILL "$@" 2>/dev/null || true', "sh", ...(await processesOf(part, server))]);
   await waitForNewStart(part, before);
 }
 

@@ -5,8 +5,8 @@ connections:
   - { from: mta-in, to: smtp-access, ports: [10031, 10032] }
   - { from: mta-in, to: content-filter, ports: [11332] }
   - { from: content-filter, to: smtp-access, ports: [8080] }
-  - { from: config-worker, to: smtp-access, ports: [8081] }
   - { from: smtp-access, to: config-read, ports: [8081] }
+  - { from: smtp-access, to: config-write, ports: [8081] }
   - { from: config-read, to: postgresql, ports: [5432] }
   - { from: config-write, to: postgresql, ports: [5432] }
   - { from: config-worker, to: postgresql, ports: [5432] }
@@ -16,8 +16,8 @@ connections:
   - { from: keycloak, to: postgresql, ports: [5432] }
 
 # From a proxy to a part. The admin proxy uses HTTPS. The proxies are outside the mesh. Each proxy also needs Envoy Gateway and the cluster DNS.
+# The mail proxy of each server is not here: it reaches only mta-in on the same server, see network-policies.yaml.
 fromProxy:
-  - { proxy: mail, to: mta-in, ports: [25] }
   - { proxy: admin, to: admin-ui, ports: [8443] }
   - { proxy: admin, to: config-read, ports: [8443] }
   - { proxy: admin, to: config-write, ports: [8443] }
@@ -34,6 +34,3 @@ usesDns: [mta-in, content-filter, smtp-access, config-read, config-write, config
 
 # To mail servers outside the cluster. A next hop can have each port.
 toMailServers: [mta-in]
-
-# To the Kubernetes API.
-toKubernetes: [config-worker]

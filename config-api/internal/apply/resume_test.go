@@ -2,6 +2,7 @@ package apply_test
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +19,7 @@ import (
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database/databasetest"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/settings"
 	"github.com/Scrollout/scrollout-f2-shared/expect"
+	"github.com/Scrollout/scrollout-f2-shared/postgres"
 	"github.com/Scrollout/scrollout-f2-shared/postgrestest"
 )
 
@@ -27,12 +28,8 @@ func TestRunContinuesAfterASilentConnection(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	proxy := postgrestest.NewProxy(t, s.database.Database)
-	var newest atomic.Int64
-	uses := statesFunc(func() ([]apply.State, error) {
-		return []apply.State{{Current: settings.RevisionNumber(newest.Load())}}, nil
-	})
 	log := &logged{}
-	worker := expect.Must(apply.NewWorker(slog.New(slog.NewTextHandler(log, nil)), s.through(t, proxy.Address), uses))
+	worker := expect.Must(apply.NewWorker(slog.New(slog.NewTextHandler(log, nil)), s.through(t, proxy.Address)))
 	ctx, stop := context.WithCancel(t.Context())
 	var group sync.WaitGroup
 	group.Go(func() { _ = worker.Run(ctx) })
@@ -40,12 +37,10 @@ func TestRunContinuesAfterASilentConnection(t *testing.T) {
 	defer stop()
 	becomesApplied := func(name string) {
 		number := s.add(t, name)
-		newest.Store(int64(number))
-		for end := time.Now().Add(12 * time.Second); s.results(t, number) != "applied"; time.Sleep(50 * time.Millisecond) {
-			if time.Now().After(end) {
-				t.Fatalf("the change of %s stays %q", name, s.results(t, number))
-			}
-		}
+		becomesTrue(t, "the change of "+name+" is applied", func() bool {
+			s.reportAll(t, mailServer{name: "mail-1"})
+			return s.results(t, number) == "applied"
+		})
 	}
 	becomesApplied("a.example")
 	proxy.Silence()
@@ -56,8 +51,9 @@ func TestRunContinuesAfterASilentConnection(t *testing.T) {
 	}
 }
 
-// The waits of the circuit breaker and of the worker add up. FR-051 permits 5 s for all steps of a change together,
-// and the steps without a fault need at most 3 s of them (research.md, R11).
+// The waits add up to 2 s at most: 1 s of the circuit breaker, 0.5 s until the worker tries again and publishes, and 0.5 s until the round
+// that reads the report. The other 0.5 s are for the work. FR-051 permits 5 s for all steps of a change together. The steps that are not in
+// this test need at most 2.5 s of them: a mail server fetches the list in 0.5 s and loads the revision in 1 s, and the page updates in 1 s.
 func TestAChangeIsFastAfterPostgreSQLReturns(t *testing.T) {
 	t.Parallel()
 	const outage, longest = 8 * time.Second, 2500 * time.Millisecond
@@ -67,11 +63,7 @@ func TestAChangeIsFastAfterPostgreSQLReturns(t *testing.T) {
 			t.Parallel()
 			s := newSystem(t)
 			proxy := postgrestest.NewProxy(t, s.database.Database)
-			var newest atomic.Int64
-			uses := statesFunc(func() ([]apply.State, error) {
-				return []apply.State{{Current: settings.RevisionNumber(newest.Load())}}, nil
-			})
-			worker := expect.Must(apply.NewWorker(slog.New(slog.DiscardHandler), s.through(t, proxy.Address), uses))
+			worker := expect.Must(apply.NewWorker(slog.New(slog.DiscardHandler), s.through(t, proxy.Address)))
 			ctx, stop := context.WithCancel(t.Context())
 			var group sync.WaitGroup
 			group.Go(func() { _ = worker.Run(ctx) })
@@ -82,13 +74,10 @@ func TestAChangeIsFastAfterPostgreSQLReturns(t *testing.T) {
 			proxy.Start()
 			start := time.Now()
 			number := s.add(t, "a.example")
-			newest.Store(int64(number))
-			for s.results(t, number) != "applied" {
-				time.Sleep(20 * time.Millisecond)
-				if time.Since(start) > 12*time.Second {
-					break
-				}
-			}
+			becomesTrue(t, "the change is applied", func() bool {
+				s.reportAll(t, mailServer{name: "mail-1"})
+				return s.results(t, number) == "applied"
+			})
 			if took := time.Since(start); took > longest {
 				t.Errorf("the change took %s", took)
 			}
@@ -198,25 +187,35 @@ func (l *line) isBroken() bool {
 	return l.broken
 }
 
-// mailServer does what smtp-access does with the published list: it refuses one revision, and removes what the list refuses.
+// mailServer does what smtp-access does with the published list: it uses the newest revision that nobody refused,
+// and names each refused one as removed. It refuses the revision bad.
 type mailServer struct {
-	reader *apply.Store
-	bad    settings.RevisionNumber
+	name string
+	bad  settings.RevisionNumber
 }
 
-func (m mailServer) States(ctx context.Context) ([]apply.State, error) {
-	list, err := m.reader.PublishedList(ctx)
-	if err != nil {
-		return nil, err
-	}
-	state := apply.State{Current: list.Current, Refused: map[settings.RevisionNumber]string{}, Removed: list.Refused}
-	if m.bad != 0 {
-		state.Current = list.NewestApplied
-		if !slices.Contains(list.Refused, m.bad) {
-			state.Refused[m.bad] = "cannotStoreRevision"
+func (m mailServer) state(list apply.PublishedList) mailReport {
+	report := mailReport{removed: list.Refused}
+	for _, revision := range list.Revisions {
+		switch {
+		case revision == m.bad:
+			report.refused = refuse(revision)
+		case !slices.Contains(list.Refused, revision) && len(report.refused) == 0:
+			report.current = revision
+		default:
+			// It contains the values of the refused one.
 		}
 	}
-	return []apply.State{state}, nil
+	return report
+}
+
+// reportAll lets each mail server read the list and store its report.
+func (s *system) reportAll(t *testing.T, servers ...mailServer) {
+	t.Helper()
+	list := s.list(t)
+	for _, server := range servers {
+		storeReport(t, s.database, server.name, server.state(list))
+	}
 }
 
 // through gives the store of a worker whose connection goes through another host and port.
@@ -225,19 +224,20 @@ func (s *system) through(t *testing.T, address string) *apply.Store {
 	return expect.Must(apply.NewStore(s.database.OpenThrough(t, databasetest.Worker, address)))
 }
 
-func (s *system) newWorker(t *testing.T, servers apply.MailServers) *apply.Worker {
+func (s *system) newWorker(t *testing.T) *apply.Worker {
 	t.Helper()
-	return expect.Must(apply.NewWorker(slog.New(slog.DiscardHandler), s.publisher(t), servers))
+	return expect.Must(apply.NewWorker(slog.New(slog.DiscardHandler), s.publisher(t)))
 }
 
 // crash lets a worker work until its connection breaks, or until it has done all rounds. It reports if the connection broke.
-func (s *system) crash(t *testing.T, servers apply.MailServers, messages int, deliver bool) bool {
+func (s *system) crash(t *testing.T, servers []mailServer, messages int, deliver bool) bool {
 	t.Helper()
 	l := newLine(t, s.database.Server(), messages, deliver)
 	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
 	defer stop()
-	worker := expect.Must(apply.NewWorker(slog.New(slog.DiscardHandler), s.through(t, l.listener.Addr().String()), servers))
+	worker := expect.Must(apply.NewWorker(slog.New(slog.DiscardHandler), s.through(t, l.listener.Addr().String())))
 	for range rounds {
+		s.reportAll(t, servers...)
 		if err := worker.Round(ctx); err != nil {
 			if !l.isBroken() {
 				t.Fatalf("message %d: %v", messages, err)
@@ -248,7 +248,7 @@ func (s *system) crash(t *testing.T, servers apply.MailServers, messages int, de
 	return l.isBroken()
 }
 
-// rounds are enough for a failure: refusal, then confirmation.
+// rounds are enough for a failure with one server: publication, then refusal, then confirmation.
 const rounds = 3
 
 func (s *system) changes(t *testing.T, revisions ...settings.RevisionNumber) string {
@@ -267,23 +267,32 @@ func (s *system) changes(t *testing.T, revisions ...settings.RevisionNumber) str
 func TestACrashAtAnyStepLosesNoJobAndRepeatsNoEffect(t *testing.T) {
 	t.Parallel()
 	for name, test := range map[string]struct {
-		refuse bool
-		want   string
+		servers int
+		refuse  bool
+		want    string
 	}{
-		"applied": {false, "applied, applied"},
-		"failed":  {true, "failed cannotStoreRevision, failed baseRefused"},
+		"applied":                 {1, false, "applied, applied"},
+		"failed with one server":  {1, true, "failed cannotStoreRevision, failed baseRefused"},
+		"failed with two servers": {2, true, "failed cannotStoreRevision, failed baseRefused"},
 	} {
 		for _, deliver := range []bool{false, true} {
 			_ = t.Run(fmt.Sprintf("%s, delivered %t", name, deliver), func(t *testing.T) {
 				t.Parallel()
 				s := newSystem(t)
 				good := s.add(t, "good.example")
-				s.round(t, apply.State{Current: good})
+				s.round(t, slices.Repeat([]mailReport{{current: good}}, test.servers)...)
+				expect.Equal(t, "result before the crashes", s.results(t, good), "applied")
 				broken := true
 				for messages := 0; broken; messages++ {
 					// Each one is a test of its own, so its connections end with it.
 					passed := t.Run(fmt.Sprintf("message %d", messages), func(t *testing.T) {
-						broken = s.crashOnce(t, good, messages, deliver, test.refuse, test.want)
+						one, two := s.add(t, fmt.Sprintf("one-%d.example", messages)), s.add(t, fmt.Sprintf("two-%d.example", messages))
+						servers := []mailServer{{name: "mail-1"}, {name: "mail-2"}}[:test.servers]
+						if test.refuse {
+							servers[0].bad = one
+						}
+						broken = s.crash(t, servers, messages, deliver)
+						s.resume(t, servers, test.want, good, one, two)
 					})
 					// After a fault, the same step would fail again without end.
 					if !passed || messages == 1000 {
@@ -298,41 +307,54 @@ func TestACrashAtAnyStepLosesNoJobAndRepeatsNoEffect(t *testing.T) {
 	}
 }
 
-// crashOnce does one apply with a crash, and reports if the worker came to that message.
-func (s *system) crashOnce(t *testing.T, good settings.RevisionNumber, messages int, deliver, refuse bool, want string) bool {
+// resume lets the next worker end each job. The first revision already has its result.
+func (s *system) resume(t *testing.T, servers []mailServer, want string, revisions ...settings.RevisionNumber) {
 	t.Helper()
-	one, two := s.add(t, fmt.Sprintf("one-%d.example", messages)), s.add(t, fmt.Sprintf("two-%d.example", messages))
-	servers := mailServer{reader: s.publications}
-	if refuse {
-		servers.bad = one
-	}
-	broken := s.crash(t, servers, messages, deliver)
-	next := s.newWorker(t, servers)
+	next := s.newWorker(t)
 	for range rounds {
+		s.reportAll(t, servers...)
 		expect.NoError(t, next.Round(t.Context()))
 	}
-	expect.Equal(t, "results", s.results(t, one, two), want)
+	expect.Equal(t, "results", s.results(t, revisions[1:]...), want)
 	// Also the times: no later round writes a result again.
-	before := s.changes(t, good, one, two)
+	before := s.changes(t, revisions...)
+	s.reportAll(t, servers...)
 	expect.NoError(t, next.Round(t.Context()))
-	expect.Equal(t, "records after one more round", s.changes(t, good, one, two), before)
-	return broken
+	expect.Equal(t, "records after one more round", s.changes(t, revisions...), before)
 }
 
-// A stop while the mail servers answer is the longest step of a round.
-func TestAStopDuringTheQuestionLosesNoJob(t *testing.T) {
+//go:embed testdata/registration.sql
+var registrationSQL string
+
+//go:embed testdata/registration_lock.sql
+var registrationLockSQL string
+
+// A stop while config-write registers a server is the longest step of a round.
+func TestAStopDuringARegistrationLosesNoJob(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t)
 	first := s.add(t, "a.example")
+	s.report(t, mailReport{current: first})
+	isInLock := func(granted bool) func() bool {
+		return func() bool {
+			return s.database.Run(t.Context(), databasetest.Migration, registrationLockSQL, postgres.Values{"granted": granted}) == nil
+		}
+	}
+	registered := make(chan error, 1)
+	go func() { registered <- s.database.Run(t.Context(), databasetest.Migration, registrationSQL) }()
+	becomesTrue(t, "config-write has the lock", isInLock(true))
+
 	ctx, stop := context.WithCancel(t.Context())
-	stopped := s.newWorker(t, statesFunc(func() ([]apply.State, error) {
-		stop()
-		return nil, ctx.Err()
-	}))
-	if err := stopped.Run(ctx); !errors.Is(err, context.Canceled) {
+	defer stop()
+	ended, worker := make(chan error, 1), s.newWorker(t)
+	go func() { ended <- worker.Run(ctx) }()
+	becomesTrue(t, "config-worker waits for the lock", isInLock(false))
+	stop()
+	if err := <-ended; !errors.Is(err, context.Canceled) {
 		t.Errorf("Run = %v", err)
 	}
+	expect.NoError(t, <-registered)
 	expect.Equal(t, "after the stop", s.results(t, first), "waiting")
-	expect.NoError(t, s.newWorker(t, mailServer{reader: s.publications}).Round(t.Context()))
+	expect.NoError(t, s.newWorker(t).Round(t.Context()))
 	expect.Equal(t, "after the next start", s.results(t, first), "applied")
 }

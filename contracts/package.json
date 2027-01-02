@@ -4,7 +4,7 @@
   "description": "Generates the OpenAPI files of Scrollout F2 from TypeSpec",
   "scripts": {
     "format": "tsp format \"*.tsp\"",
-    "build": "tsp compile settings-api.tsp --warn-as-error --option \"@typespec/openapi3.output-file=settings-api.openapi.yaml\" && tsp compile published-revisions.tsp --warn-as-error --option \"@typespec/openapi3.output-file=published-revisions.openapi.yaml\" && tsp compile message-settings.tsp --warn-as-error --option \"@typespec/openapi3.output-file=message-settings.openapi.yaml\""
+    "build": "tsp compile settings-api.tsp --warn-as-error --option \"@typespec/openapi3.output-file=settings-api.openapi.yaml\" && tsp compile published-revisions.tsp --warn-as-error --option \"@typespec/openapi3.output-file=published-revisions.openapi.yaml\" && tsp compile server-reports.tsp --warn-as-error --option \"@typespec/openapi3.output-file=server-reports.openapi.yaml\" && tsp compile message-settings.tsp --warn-as-error --option \"@typespec/openapi3.output-file=message-settings.openapi.yaml\""
   },
   "devDependencies": {
     "@stoplight/spectral-cli": "6.17.1",

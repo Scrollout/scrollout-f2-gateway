@@ -39,6 +39,8 @@ const (
 	KindPreconditionRequired Kind = "precondition-required"
 	KindDomainChanged        Kind = "domain-changed"
 	KindDomainExists         Kind = "domain-exists"
+	KindReportOutdated       Kind = "report-outdated"
+	KindInvalidReport        Kind = "invalid-report"
 	KindTooLarge             Kind = "too-large"
 	KindUnsupportedMediaType Kind = "unsupported-media-type"
 	KindMethodNotAllowed     Kind = "method-not-allowed"
@@ -57,9 +59,11 @@ func answerOf(k Kind) (status int, title string) {
 		KindNotFound:             {http.StatusNotFound, "This resource does not exist"},
 		KindMalformed:            {http.StatusBadRequest, "The request is not correct"},
 		KindInvalidValues:        {http.StatusUnprocessableEntity, "Correct the values"},
-		KindPreconditionRequired: {http.StatusPreconditionRequired, "State the version of the domain"},
+		KindPreconditionRequired: {http.StatusPreconditionRequired, "State the version that this request replaces"},
 		KindDomainChanged:        {http.StatusPreconditionFailed, "Another person changed this domain"},
 		KindDomainExists:         {http.StatusPreconditionFailed, "This domain exists"},
+		KindReportOutdated:       {http.StatusPreconditionFailed, "A newer report or a removal is stored"},
+		KindInvalidReport:        {http.StatusUnprocessableEntity, "Correct the report"},
 		KindTooLarge:             {http.StatusRequestEntityTooLarge, "The request is too large"},
 		KindUnsupportedMediaType: {http.StatusUnsupportedMediaType, "Send application/json"},
 		KindMethodNotAllowed:     {http.StatusMethodNotAllowed, "This resource does not have this method"},
@@ -103,18 +107,28 @@ func (a *Answers) WriteProblem(w http.ResponseWriter, r *http.Request, kind Kind
 	a.send(w, r, "application/problem+json", status, content)
 }
 
-// WriteFault answers an error of the database. Only the log has its cause.
-func (a *Answers) WriteFault(w http.ResponseWriter, r *http.Request, err error) {
+// KindOf gives the kind of the answer to an error of the database.
+func KindOf(err error) Kind {
 	switch {
 	case errors.Is(err, database.ErrNotFound):
-		a.WriteProblem(w, r, KindNotFound, "")
+		return KindNotFound
 	case database.IsUnavailable(err):
-		a.logger.WarnContext(r.Context(), "the store does not answer", slog.Any("error", err))
-		a.WriteProblem(w, r, KindUnavailable, "")
+		return KindUnavailable
 	default:
-		a.logger.ErrorContext(r.Context(), "request failed", slog.Any("error", err))
-		a.WriteProblem(w, r, KindInternal, "")
+		return KindInternal
 	}
+}
+
+// WriteFault answers an error of the database. Only the log has its cause.
+func (a *Answers) WriteFault(w http.ResponseWriter, r *http.Request, err error) {
+	kind := KindOf(err)
+	if kind == KindUnavailable {
+		a.logger.WarnContext(r.Context(), "the store does not answer", slog.Any("error", err))
+	}
+	if kind == KindInternal {
+		a.logger.ErrorContext(r.Context(), "request failed", slog.Any("error", err))
+	}
+	a.WriteProblem(w, r, kind, "")
 }
 
 // Fault answers after an unexpected fault.

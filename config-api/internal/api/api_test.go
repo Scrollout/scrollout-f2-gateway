@@ -20,7 +20,6 @@ import (
 	"github.com/go-jose/go-jose/v4"
 
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/actor"
-	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database/databasetest"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/settings"
@@ -42,8 +41,7 @@ func TestOneDomainFromAddToApplied(t *testing.T) {
 	expect.NoError(t, err)
 	revision, err := settings.ParseRevisionNumber(strings.TrimPrefix(location, "/changes/"))
 	expect.NoError(t, err)
-	_, err = s.worker.StoreAnswer(t.Context(), apply.Answer{Used: revision})
-	expect.NoError(t, err)
+	s.decide(t, `{"registered":false,"current":`+revision.String()+`,"refused":[],"removed":[]}`)
 	expect.Equal(t, "result", s.as(t, get(location)).body["result"], any("applied"))
 
 	found := s.as(t, get("/domains/a.example."))
@@ -642,17 +640,15 @@ func TestPublishedRevisions(t *testing.T) {
 	first, firstNumber := add("a.example")
 	wantList("first revision", map[string]any{"current": first, "revisions": []any{first}, "refused": []any{}})
 	wantRevision(firstNumber, map[string]any{"formatVersion": 1.0, "revision": first, "domains": []any{published("a.example")}})
-	_, err := s.worker.StoreAnswer(t.Context(), apply.Answer{Used: firstNumber})
-	expect.NoError(t, err)
+	s.decide(t, `{"registered":false,"current":`+firstNumber.String()+`,"refused":[],"removed":[]}`)
 	wantList("applied revision", map[string]any{"current": first, "newestApplied": first, "revisions": []any{first}, "refused": []any{}})
 
 	second, secondNumber := add("b.example")
 	wantRevision(secondNumber, map[string]any{
 		"formatVersion": 1.0, "revision": second, "baseRevision": first, "domains": []any{published("a.example"), published("b.example")},
 	})
-	refused := map[settings.RevisionNumber]string{secondNumber: "cannotStoreRevision"}
-	_, err = s.worker.StoreAnswer(t.Context(), apply.Answer{Used: firstNumber, Refused: refused})
-	expect.NoError(t, err)
+	refused := `[{"revision":` + secondNumber.String() + `,"reason":"cannotStoreRevision"}]`
+	s.decide(t, `{"registered":true,"current":`+firstNumber.String()+`,"refused":`+refused+`,"removed":[]}`)
 	wantList("refused revision", map[string]any{"current": second, "newestApplied": first, "revisions": []any{first, second}, "refused": []any{second}})
 	wantAnswer(t, "no number", s.published.send(t, get("/publishedRevisions/x")), http.StatusNotFound, "not-found")
 }

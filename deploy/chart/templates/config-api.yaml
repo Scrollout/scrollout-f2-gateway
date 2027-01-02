@@ -46,8 +46,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ $name }}
-      # Only the worker uses the Kubernetes API.
-      automountServiceAccountToken: {{ eq $process "worker" }}
+      automountServiceAccountToken: false
       securityContext: {{- include "f2.podSecurity" $ | nindent 8 }}
       {{- if ne $process "worker" }}
       hostAliases: {{- include "f2.adminHosts" $ | nindent 8 }}
@@ -59,12 +58,7 @@ spec:
           env:
             {{- include "f2.databaseEnvironment" (dict "context" $ "role" $name "database" "settings") | nindent 12 }}
             - { name: F2_HEALTH_PORT, value: "8082" }
-            {{- if eq $process "worker" }}
-            # The port of smtp-access for its state.
-            - { name: F2_STATE_PORT, value: "8081" }
-            - { name: F2_NAMESPACE, value: {{ $.Release.Namespace }} }
-            - { name: F2_MAIL_SERVERS, value: smtp-access }
-            {{- else }}
+            {{- if ne $process "worker" }}
             - { name: F2_SETTINGS_PORT, value: "8443" }
             - { name: F2_CERTIFICATE_FILE, value: /server-certificate/tls.crt }
             - { name: F2_KEY_FILE, value: /server-certificate/tls.key }
@@ -78,9 +72,11 @@ spec:
             - { name: F2_PUBLISHED_PORT, value: "8081" }
             {{- end }}
             {{- if eq $process "write" }}
+            # The mail servers send their reports to this port.
+            - { name: F2_REPORTS_PORT, value: "8081" }
             # A next hop with one of these values would send mail in a circle.
             - { name: F2_GATEWAY_NAMES, value: {{ $.Values.hosts | values | compact | sortAlpha | join "," | quote }} }
-            - { name: F2_GATEWAY_ADDRESSES, value: {{ $.Values.addresses | values | sortAlpha | join "," | quote }} }
+            - { name: F2_GATEWAY_ADDRESSES, value: {{ include "f2.eachMailServer" (dict "context" $ "value" "address") | fromJsonArray | concat (list $.Values.addresses.admin) | sortAlpha | join "," | quote }} }
             - { name: F2_CLUSTER_NETWORKS, value: {{ $.Values.networks | values | sortAlpha | join "," | quote }} }
             {{- end }}
           {{- include "f2.probes" $ | nindent 10 }}
@@ -118,7 +114,7 @@ metadata:
   labels: {{- $labels | nindent 4 }}
 spec:
   selector: { app: config-write }
-  ports: [{ name: https-settings, port: 8443 }]
+  ports: [{ name: https-settings, port: 8443 }, { name: http-reports, port: 8081 }]
 {{- range $part := list "config-read" "config-write" }}
 ---
 {{ include "f2.proxyTls" (dict "context" $ "part" $part) }}
@@ -139,24 +135,6 @@ spec:
   directResponse: { statusCode: 400 }
 ---
 {{ include "f2.proxyErrors" (dict "context" . "name" "settings-api" "format" "problem") }}
----
-# The worker reads how many mail servers there must be, and where they are. It has no other right.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: config-worker
-  labels: {{- $labels | nindent 4 }}
-rules:
-  - { apiGroups: [apps], resources: [statefulsets], resourceNames: [smtp-access], verbs: [get] }
-  - { apiGroups: [""], resources: [pods], verbs: [list] }
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: config-worker
-  labels: {{- $labels | nindent 4 }}
-roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: config-worker }
-subjects: [{ kind: ServiceAccount, name: config-worker, namespace: {{ .Release.Namespace }} }]
 ---
 # The program itself waits for PostgreSQL, so Kubernetes does not repeat the job.
 apiVersion: batch/v1

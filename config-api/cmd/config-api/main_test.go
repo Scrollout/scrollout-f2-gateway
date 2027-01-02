@@ -16,9 +16,9 @@ func TestTheLastErrorIsALogLine(t *testing.T) {
 	t.Parallel()
 	tests := map[string]expect.Start{
 		"read, no settings":       {Service: "config-read", Arguments: []string{"read"}, Faults: []string{"F2_ISSUER", "F2_AUDIENCE", "F2_ROLE_CLAIM", "F2_ADMINISTRATOR_ROLE", "F2_SETTINGS_PORT", "F2_PUBLISHED_PORT", "F2_HEALTH_PORT", "F2_CERTIFICATE_FILE", "F2_KEY_FILE"}},
-		"write, no settings":      {Service: "config-write", Arguments: []string{"write"}, Faults: []string{"F2_GATEWAY_ADDRESSES", "F2_CLUSTER_NETWORKS"}},
-		"worker, no settings":     {Service: "config-worker", Arguments: []string{"worker"}, Faults: []string{"F2_NAMESPACE", "F2_MAIL_SERVERS", "F2_STATE_PORT", "F2_HEALTH_PORT"}},
-		"worker, wrong log level": {Service: "config-worker", Arguments: []string{"worker"}, Settings: []string{"F2_LOG_LEVEL=x"}, Faults: []string{"F2_LOG_LEVEL", "F2_NAMESPACE"}},
+		"write, no settings":      {Service: "config-write", Arguments: []string{"write"}, Faults: []string{"F2_GATEWAY_ADDRESSES", "F2_CLUSTER_NETWORKS", "F2_REPORTS_PORT"}},
+		"worker, no settings":     {Service: "config-worker", Arguments: []string{"worker"}, Faults: []string{"F2_HEALTH_PORT"}},
+		"worker, wrong log level": {Service: "config-worker", Arguments: []string{"worker"}, Settings: []string{"F2_LOG_LEVEL=x"}, Faults: []string{"F2_LOG_LEVEL", "F2_HEALTH_PORT"}},
 		"read, issuer without https": {Service: "config-read", Arguments: []string{"read"}, Settings: []string{
 			"F2_ISSUER=login.example", "F2_AUDIENCE=a", "F2_ROLE_CLAIM=b", "F2_ADMINISTRATOR_ROLE=c",
 			"F2_CERTIFICATE_FILE=d", "F2_KEY_FILE=e", "F2_SETTINGS_PORT=1", "F2_PUBLISHED_PORT=2", "F2_HEALTH_PORT=3",

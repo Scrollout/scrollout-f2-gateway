@@ -101,7 +101,12 @@ func (c *configRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(answer.Body.Bytes())
 }
 
-func TestRevisionState(t *testing.T) {
+// noReports is a config-write that takes each report.
+type noReports struct{}
+
+func (noReports) Report(context.Context, revisions.State) error { return nil }
+
+func TestTheClientKeepsTheContractOfThePublishedRevisions(t *testing.T) {
 	t.Parallel()
 	router := loadContract(t, "published-revisions")
 	revision := func(number int) string {
@@ -117,27 +122,18 @@ func TestRevisionState(t *testing.T) {
 	folder, err := revisions.OpenFolder(t.TempDir())
 	expect.NoError(t, err)
 	defer func() { expect.NoError(t, folder.Close()) }()
-	logger := slog.New(slog.DiscardHandler)
-	settings, err := revisions.Open(t.Context(), logger, folder, expect.Must(revisions.NewClient(server.URL)))
+	settings, err := revisions.Open(t.Context(), slog.New(slog.DiscardHandler), folder, expect.Must(revisions.NewClient(server.URL)), noReports{})
 	expect.NoError(t, err)
 
-	want := []string{
-		`{"refused":[],"removed":[]}`,
-		`{"current":2,"refused":[{"revision":4,"reason":"unknownFormat"}],"removed":[3]}`,
+	want := []revisions.State{
+		{Refused: []revisions.RefusedRevision{}, Removed: []revisions.Number{}},
+		{Current: 2, Refused: []revisions.RefusedRevision{{Revision: 4, Reason: revisions.UnknownFormat}}, Removed: []revisions.Number{3}},
 	}
 	for i, state := range want {
 		if i > 0 {
 			expect.NoError(t, settings.Round(t.Context()))
 		}
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revisionState", http.NoBody)
-		answer := httptest.NewRecorder()
-		expect.Must(settings.Handler(logger)).ServeHTTP(answer, request)
-		if call := checkCall(t.Context(), t, router, request); call != nil {
-			checkAnswer(t.Context(), t, call, answer)
-		}
-		if got := answer.Body.String(); got != state {
-			t.Errorf("state %s, want %s", got, state)
-		}
+		expect.Equal(t, fmt.Sprintf("state after %d rounds", i), settings.State(), state)
 	}
 
 	// The second question for the list has the tag of the first answer.

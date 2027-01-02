@@ -2,6 +2,18 @@
 {{- $labels := include "f2.labels" . }}
 {{- /* The mesh carries each connection between two parts on this port. The rules of the mesh check the real port. */}}
 {{- $mesh := list 15008 }}
+{{- $proxies := list (dict "policy" "admin-proxy" "gateway" "admin" "port" 10443) }}
+{{- $fromProxy := list }}
+{{- range $list.fromProxy }}
+{{- $fromProxy = append $fromProxy (dict "policy" (print .proxy "-proxy") "gateway" .proxy "to" .to "pods" (dict "app" .to) "ports" .ports) }}
+{{- end }}
+{{- /* The Service does not stop a call to the address of another pod, so the rules name the pod. Its volumes tie pod <number> to this server. */}}
+{{- range $number, $server := include "f2.mailServers" . | fromJsonArray }}
+{{- $proxy := dict "policy" (printf "mail-proxy-%d" $number) "gateway" (printf "mail-%d" $number) "port" 10025 }}
+{{- $pods := dict "app" "mta-in" "statefulset.kubernetes.io/pod-name" (printf "mta-in-%d" $number) }}
+{{- $proxies = append $proxies $proxy }}
+{{- $fromProxy = append $fromProxy (merge (dict "to" "mta-in" "pods" $pods "ports" (list 25)) $proxy) }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -62,19 +74,19 @@ spec:
     - to: [{ podSelector: { {{ include "f2.pods" .to }} } }]
       ports: {{- include "f2.tcpPorts" $mesh | nindent 8 }}
 {{- end }}
-{{- range $list.fromProxy }}
+{{- range $fromProxy }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ .proxy }}-proxy-to-{{ .to }}
+  name: {{ .policy }}-to-{{ .to }}
   labels: {{- $labels | nindent 4 }}
 spec:
-  podSelector: {{- include "f2.pods" .to | nindent 4 }}
+  podSelector: { matchLabels: {{ .pods | toJson }} }
   policyTypes: [Ingress]
   ingress:
     - from:
-        - {{- include "f2.proxyPods" .proxy | nindent 10 }}
+        - {{- include "f2.proxyPods" .gateway | nindent 10 }}
       ports: {{- include "f2.tcpPorts" .ports | nindent 8 }}
 {{- end }}
 {{- range $list.toAdminProxy }}
@@ -127,49 +139,41 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
-            except: {{ list $.Values.networks.pods $.Values.networks.services (printf "%s/32" $.Values.addresses.mail) (printf "%s/32" $.Values.addresses.admin) | toJson }}
+            except:
+              - {{ $.Values.networks.pods }}
+              - {{ $.Values.networks.services }}
+              - {{ $.Values.addresses.admin }}/32
+              {{- range include "f2.eachMailServer" (dict "context" $ "value" "address") | fromJsonArray }}
+              - {{ . }}/32
+              {{- end }}
         - ipBlock: { cidr: "2000::/3" }
       ports: [{ protocol: TCP, port: 1, endPort: 65535 }]
 {{- end }}
-{{- range $list.toKubernetes }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ . }}-out-to-kubernetes
-  labels: {{- $labels | nindent 4 }}
-spec:
-  podSelector: {{- include "f2.pods" . | nindent 4 }}
-  policyTypes: [Egress]
-  egress:
-    - to: [{ ipBlock: { cidr: "{{ $.Values.addresses.admin }}/32" } }]
-      ports: [{ protocol: TCP, port: 6443 }]
-{{- end }}
-{{- range $name, $port := dict "mail" 10025 "admin" 10443 }}
+{{- range $proxy := $proxies }}
 ---
 # A proxy takes traffic only on its own port. It connects only to its parts, and to Envoy Gateway for its configuration.
 # It finds Envoy Gateway by its host name.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ $name }}-proxy
+  name: {{ .policy }}
   namespace: envoy-gateway-system
   labels: {{- $labels | nindent 4 }}
 spec:
   podSelector:
-    matchLabels: { gateway.envoyproxy.io/owning-gateway-name: {{ $name }} }
+    matchLabels: { gateway.envoyproxy.io/owning-gateway-name: {{ .gateway | quote }} }
   policyTypes: [Ingress, Egress]
   ingress:
-    - ports: [{ protocol: TCP, port: {{ $port }} }]
+    - ports: [{ protocol: TCP, port: {{ .port }} }]
   egress:
     - to: [{ podSelector: { matchLabels: { control-plane: envoy-gateway } } }]
       ports: [{ protocol: TCP, port: 18000 }]
     - {{ include "f2.toClusterDns" $ | nindent 6 | trim }}
-    {{- range $list.fromProxy }}
-    {{- if eq .proxy $name }}
+    {{- range $fromProxy }}
+    {{- if eq .policy $proxy.policy }}
     - to:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: {{ $.Release.Namespace }} } }
-          podSelector: {{- include "f2.pods" .to | nindent 12 }}
+          podSelector: { matchLabels: {{ .pods | toJson }} }
       ports: {{- include "f2.tcpPorts" .ports | nindent 8 }}
     {{- end }}
     {{- end }}

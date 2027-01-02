@@ -15,7 +15,7 @@ using TypeSpec.OpenAPI;
  */
 @service(#{ title: "Scrollout F2 settings API" })
 @info(#{
-  version: "0.1.0",
+  version: "0.2.0",
   contact: #{
     name: "Scrollout F2",
     url: "https://github.com/Scrollout/scrollout-f2-gateway",
@@ -26,6 +26,12 @@ using TypeSpec.OpenAPI;
   },
 })
 @tagMetadata("users", #{ description: "The caller" })
+@tagMetadata(
+  "servers",
+  #{
+    description: "Mail servers of the gateway, their registration and removal",
+  }
+)
 @tagMetadata(
   "domains",
   #{ description: "Hosted domains with their values in use" }
@@ -62,7 +68,7 @@ scalar DomainName extends string;
 /**
  * Host name, IPv4 or IPv6 address with an optional port. IPv6 with a port needs brackets.
  * The answer leaves out port 25.
- * The last label of a new host name is not a number, also not in hexadecimal form, e.g. `0x7f000001`. An answer can have such a name from before this rule.
+ * The last label of a new host name is not a number, also not in hexadecimal form, for example `0x7f000001`. An answer can have such a name from before this rule.
  */
 @minLength(1)
 @maxLength(261)
@@ -72,6 +78,10 @@ scalar NextHop extends string;
 /** A later version can add values. A client shows an unknown value as text. */
 enum ApplyResult {
   waiting,
+
+  /** At least one server uses the change. `missingServers` names the others. */
+  appliedInPart,
+
   applied,
   failed,
 }
@@ -154,8 +164,17 @@ model Change {
   newValues: DomainValues;
   result: ApplyResult;
 
-  /** Fixed code, only with the result `failed`, e.g. `cannotStoreRevision`. */
+  /** Fixed code of the first stored refusal, only with the result `failed`, for example `cannotStoreRevision`. */
   reason?: string;
+
+  /** Only with the result `failed`: each server that refused the change before it failed. Absent for a change from before version 0.2.0. */
+  refusedBy?: ServerName[];
+
+  /**
+   * Registered servers that did not confirm the change and did not refuse it, sorted by name.
+   * Always with `appliedInPart`. With `waiting`, only from 60 seconds after the save on, and without the servers that use a newer revision.
+   */
+  missingServers?: ServerName[];
 
   finishedAt?: utcDateTime;
   ...Record<never>;
@@ -163,6 +182,75 @@ model Change {
 
 model ChangeList {
   changes: Change[];
+  ...Record<never>;
+}
+
+/** Settings that a server uses, from its last report. A later version can add values. */
+enum ServerSettings {
+  /** The newest applied revision, or a newer one that has not failed and that no server refused. */
+  newest,
+
+  /** A revision that is lower than the newest applied one. */
+  older,
+
+  /** A revision that failed or that a server refused. */
+  failed,
+
+  /** The server has no settings that it can use, for example because the site has none yet. */
+  none,
+}
+
+model Server {
+  name: ServerName;
+  registeredAt: utcDateTime;
+  reportedAt: utcDateTime;
+  settings: ServerSettings;
+
+  /** Revision in use. Absent with the value `none`. */
+  revision?: RevisionNumber;
+
+  ...Record<never>;
+}
+
+model ServerList {
+  servers: Server[];
+  ...Record<never>;
+}
+
+enum ServerEventType {
+  serverRegistered,
+  serverRemoved,
+}
+
+enum ServerEventOutcome {
+  success,
+}
+
+/** One audit entry. It never changes. */
+model ServerAuditEntry {
+  /** Grows with each entry. */
+  number: int64;
+
+  type: ServerEventType;
+  server: ServerName;
+  occurredAt: utcDateTime;
+
+  /**
+   * Address that opened the connection: of the server, or of the client that called this API.
+   * For a removal on a page of the admin UI, it is the address of the admin UI. Its log has the address of the administrator.
+   */
+  sourceAddress: string;
+
+  outcome: ServerEventOutcome;
+
+  /** Only with `serverRemoved`: the administrator. */
+  actor?: Actor;
+
+  ...Record<never>;
+}
+
+model ServerAuditEntryList {
+  serverAuditEntries: ServerAuditEntry[];
   ...Record<never>;
 }
 
@@ -197,15 +285,34 @@ model Found<T> {
 model FoundDomain {
   ...Found<Domain>;
 
-  /** Number of the revision that last changed these values and has not failed. A strong tag, e.g. `"1766757600000000"`. */
+  /** Number of the revision that last changed these values and has not failed. A strong tag, for example `"1766757600000000"`. */
   @header("ETag") eTag: string;
+}
+
+/** The server. */
+model FoundServer {
+  ...Found<Server>;
+
+  /** Number of the last report. A strong tag. Each new report changes it. */
+  @header("ETag") eTag: string;
+}
+
+/** The server is not on the server list any more. */
+model Removed {
+  @statusCode _: 204;
+}
+
+/** The server sent a new report (`server-reported`). Nothing is removed. */
+model ServerReported {
+  @statusCode _: 412;
+  ...ProblemBody;
 }
 
 /** Stored. Read the address in `Location` until the result is final. */
 model Stored {
   @statusCode _: 202;
 
-  /** Address of the change, e.g. `/changes/1766757600000000`. */
+  /** Address of the change, for example `/changes/1766757600000000`. */
   @header location: UriReference;
 
   @body change: Change;
@@ -251,7 +358,7 @@ model UnsupportedMediaType {
   ...ProblemBody;
 }
 
-/** A value breaks a rule, has the wrong JSON type, e.g. the spam level `"high"`, or is missing. `errors` names each field. Nothing is stored. */
+/** A value breaks a rule, has the wrong JSON type, for example the spam level `"high"`, or is missing. `errors` names each field. Nothing is stored. */
 model InvalidValues {
   @statusCode _: 422;
   ...ProblemBody<ValidationProblem>;
@@ -343,4 +450,59 @@ interface Changes {
     /** Number of the revision that the change stored. */
     @path revision: RevisionNumber,
   ): Found<Change> | NotFound | AccessErrors;
+}
+
+@route("/servers")
+@tag("servers")
+interface Servers {
+  /** All registered servers, sorted by name. */
+  @operationId("listServers") @get listServers():
+    | Found<ServerList>
+    | AccessErrors;
+
+  /** One registered server. `404` for a removed one. */
+  @operationId("getServer") @get getServer(
+    /** Name of the server. */
+    @path server: ServerName,
+  ): FoundServer | NotFound | AccessErrors;
+
+  /**
+   * Remove a server that is switched off for good. A server that still runs registers again when it connects.
+   *
+   * - Send `If-Match` with the `ETag` of the server. Without it: `428`. A list of tags, or `*`: `400`.
+   * - The server sent a report since then: `412`.
+   * - The server is already removed: `404`, and no second audit entry.
+   */
+  @operationId("deleteServer") @delete deleteServer(
+    /** Name of the server. */
+    @path server: ServerName,
+
+    /** The `ETag` of the server. */
+    @header ifMatch?: string,
+  ):
+    | Removed
+    | Malformed
+    | NotFound
+    | ServerReported
+    | PreconditionRequired
+    | AccessErrors;
+}
+
+@route("/serverAuditEntries")
+@tag("servers")
+interface ServerAuditEntries {
+  /** Registrations and removals, newest first. */
+  @operationId("listServerAuditEntries") @get listServerAuditEntries(
+    /** Only entries of this server. */
+    @query server?: ServerName,
+
+    /** The highest number of entries in the answer. */
+    @query
+    @minValue(1)
+    @maxValue(100)
+    pageSize?: int32 = 20,
+
+    /** Only entries with a lower number. */
+    @query before?: int64,
+  ): Found<ServerAuditEntryList> | Malformed | AccessErrors;
 }

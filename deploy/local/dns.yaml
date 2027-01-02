@@ -1,18 +1,31 @@
-# Names of the test servers, for the DNS of the cluster. Only the local test system has them.
+# Names of the test servers. Only the local test system has them.
+# A DNS server of a real site is outside the cluster, and a server that is cut off from the other servers still reaches it.
+# Here, each node has its own one.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: coredns-custom
+  name: kube-dns
   namespace: kube-system
 data:
-  f2-test.server: |
+  # NodeLocal DNSCache reads this setting. The address is the one of the Service below.
+  stubDomains: |
+    { "f2.test": ["10.43.0.53"], "outside.example": ["10.43.0.53"] }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-dns
+  namespace: kube-system
+data:
+  Corefile: |
     f2.test outside.example {
+      errors
       # A test sees what the mail server does with this answer.
       template IN ANY dns-error.f2.test {
         rcode FORMERR
       }
-      file /etc/coredns/custom/f2.test.zone f2.test
-      file /etc/coredns/custom/outside.example.zone outside.example
+      file /etc/coredns/f2.test.zone f2.test
+      file /etc/coredns/outside.example.zone outside.example
     }
   f2.test.zone: |
     @ 60 IN SOA ns.f2.test. admin.f2.test. 3 60 60 60 60
@@ -26,3 +39,45 @@ data:
     @ 60 IN SOA ns.f2.test. admin.f2.test. 2 60 60 60 60
     @ 60 IN MX 10 outside-mail.f2.test.
     * 60 IN MX 10 outside-mail.f2.test.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-dns
+  namespace: kube-system
+spec:
+  clusterIP: 10.43.0.53
+  # Each node asks only its own pod.
+  internalTrafficPolicy: Local
+  selector: { app: test-dns }
+  ports:
+    - { name: dns, protocol: UDP, port: 53 }
+    - { name: dns-tcp, protocol: TCP, port: 53 }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: test-dns
+  namespace: kube-system
+spec:
+  selector: { matchLabels: { app: test-dns } }
+  template:
+    metadata:
+      labels: { app: test-dns }
+    spec:
+      automountServiceAccountToken: false
+      tolerations: [{ operator: Exists }]
+      containers:
+        - name: coredns
+          # The same image as the cluster DNS of this version of K3s.
+          image: rancher/mirrored-coredns-coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+          args: [-conf, /etc/coredns/Corefile]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+          readinessProbe: { tcpSocket: { port: 53 }, periodSeconds: 2 }
+          resources: { requests: { cpu: 10m, memory: 16Mi } }
+          volumeMounts: [{ name: zones, mountPath: /etc/coredns, readOnly: true }]
+      volumes:
+        - { name: zones, configMap: { name: test-dns } }

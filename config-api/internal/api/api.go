@@ -1,4 +1,4 @@
-// Package api joins the paths of all features to the settings API and to the published revisions.
+// Package api joins the paths of all features to the settings API, to the published revisions and to the reports of the mail servers.
 package api
 
 import (
@@ -14,6 +14,7 @@ import (
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/database"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/login"
+	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/servers"
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/internal/settings"
 	"github.com/Scrollout/scrollout-f2-shared/assert"
 )
@@ -24,6 +25,7 @@ type API struct {
 	login   *login.API
 	changes *changes.API
 	apply   *apply.API
+	servers *servers.API
 	gateway settings.Gateway
 }
 
@@ -58,7 +60,15 @@ func New(logger *slog.Logger, opened *database.Database, tokens *login.Tokens, g
 	if err != nil {
 		return nil, err
 	}
-	return &API{answers: written, login: loginAPI, changes: changeAPI, apply: publicationAPI, gateway: gateway}, nil
+	serverStore, err := servers.NewStore(opened)
+	if err != nil {
+		return nil, err
+	}
+	serverAPI, err := servers.NewAPI(logger, written, serverStore)
+	if err != nil {
+		return nil, err
+	}
+	return &API{answers: written, login: loginAPI, changes: changeAPI, apply: publicationAPI, servers: serverAPI, gateway: gateway}, nil
 }
 
 // Fault answers after an unexpected fault.
@@ -97,6 +107,12 @@ func (a *API) settings(own ...routes) http.Handler {
 // Published is for smtp-access. The mesh and the network policies allow only this caller.
 func (a *API) Published() http.Handler {
 	mux := newMux(a.apply.Reads())
+	return a.route(mux, mux)
+}
+
+// Reports is for smtp-access, as Published. Its login stores the reports, so only the process type write has it.
+func (a *API) Reports() http.Handler {
+	mux := newMux(a.servers.Reports())
 	return a.route(mux, mux)
 }
 

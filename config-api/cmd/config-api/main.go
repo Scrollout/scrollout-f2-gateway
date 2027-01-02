@@ -16,8 +16,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"k8s.io/client-go/rest"
-
 	"github.com/Scrollout/scrollout-f2-gateway/config-api/db"
 	"github.com/Scrollout/scrollout-f2-shared/platform"
 	"github.com/Scrollout/scrollout-f2-shared/postgres"
@@ -25,7 +23,7 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	code := program{os.LookupEnv, os.Stdout, os.Stderr, rest.InClusterConfig}.start(ctx, os.Args[1:])
+	code := program{os.LookupEnv, os.Stdout, os.Stderr}.start(ctx, os.Args[1:])
 	stop()
 	os.Exit(code)
 }
@@ -34,8 +32,6 @@ func main() {
 type program struct {
 	lookup              func(name string) (string, bool)
 	output, errorOutput io.Writer
-	// The account of this pod in Kubernetes.
-	account func() (*rest.Config, error)
 }
 
 // start gives the exit code.
@@ -48,7 +44,7 @@ func (p program) start(ctx context.Context, arguments []string) int {
 	}
 	config := platform.NewConfig(p.lookup)
 	logger := platform.NewLogger(p.output, "config-"+string(process), config.LogLevel())
-	if err := p.run(ctx, process, config, logger); err != nil {
+	if err := run(ctx, process, config, logger); err != nil {
 		logger.Error("the service ends with an error", slog.Any("error", err))
 		return 1
 	}
@@ -77,7 +73,7 @@ func processOf(arguments []string) (processType, error) {
 	}
 }
 
-func (p program) run(ctx context.Context, process processType, config *platform.Config, logger *slog.Logger) error {
+func run(ctx context.Context, process processType, config *platform.Config, logger *slog.Logger) error {
 	switch process {
 	case migrateProcess:
 		if err := config.Err(); err != nil {
@@ -85,7 +81,7 @@ func (p program) run(ctx context.Context, process processType, config *platform.
 		}
 		return postgres.Migrate(ctx, logger, "", db.Files())
 	case workerProcess:
-		return serveWorker(ctx, config, logger, p.account)
+		return serveWorker(ctx, config, logger)
 	case readProcess, writeProcess:
 		return serveAPI(ctx, process, config, logger)
 	default:

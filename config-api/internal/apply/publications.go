@@ -72,8 +72,17 @@ func (l PublishedList) check() error {
 	isAbsent := func(number settings.RevisionNumber) bool { return !slices.Contains(l.Revisions, number) }
 	return errors.Join(
 		assert.Parameter("NewestApplied", l.NewestApplied >= 0, "set 0 or the number of a revision"),
-		assert.Parameter("Revisions", slices.IsSorted(l.Revisions), "sort the numbers"),
+		isRising("Revisions", l.Revisions),
+		isRising("Refused", l.Refused),
 		assert.Parameter("Refused", !slices.ContainsFunc(l.Refused, isAbsent), "use only revisions of the list"))
+}
+
+// isRising tests a list that must be sorted and have each revision once.
+//
+//assertions:check
+func isRising(parameter string, numbers []settings.RevisionNumber) error {
+	rising := slices.Compact(slices.Sorted(slices.Values(numbers)))
+	return assert.Parameter(parameter, slices.Equal(numbers, rising), "sort the numbers, and use each one once")
 }
 
 // PublishedRevision never gives a revision that is not published.
@@ -91,7 +100,7 @@ func (s *Store) PublishedRevision(ctx context.Context, number settings.RevisionN
 		return PublishedRevision{}, fmt.Errorf("read the published revision: %w", err)
 	}
 	revision := PublishedRevision{number, optional(row.BaseNumber), row.Content}
-	if err := revision.check(); err != nil {
+	if err := errors.Join(revision.check(), assert.Parameter("Number", revision.Number == number, "use the revision of the question")); err != nil {
 		return PublishedRevision{}, err
 	}
 	return revision, nil
@@ -110,10 +119,11 @@ func (s *Store) Publish(ctx context.Context) (int64, error) {
 		if published, err = q.PublishRevisions(ctx); err != nil {
 			return fmt.Errorf("publish: %w", err)
 		}
-		if _, err = q.RaiseCurrentNumber(ctx); err != nil {
+		raised, err := q.RaiseCurrentNumber(ctx)
+		if err != nil {
 			return fmt.Errorf("raise the current number: %w", err)
 		}
-		return nil
+		return assert.Parameter("raised", raised <= 1, "keep only one current number")
 	})
 	return published, err
 }
@@ -126,28 +136,8 @@ func (s *Store) Waiting(ctx context.Context) ([]settings.RevisionNumber, error) 
 	if err != nil {
 		return nil, fmt.Errorf("read the waiting revisions: %w", err)
 	}
-	return toNumbers(numbers), nil
-}
-
-// Answer is what all mail servers together say about the published revisions.
-type Answer struct {
-	// Each mail server uses this revision or a newer one. 0 if one of them uses none.
-	Used settings.RevisionNumber
-	// At least one mail server refused these revisions, with a fixed code as the reason.
-	Refused map[settings.RevisionNumber]string
-	// Each mail server has removed these revisions.
-	Removed []settings.RevisionNumber
-}
-
-func (a Answer) check() error {
-	faults := assert.Parameter("Used", a.Used >= 0, "set 0 or the number of a revision")
-	for number, reason := range a.Refused {
-		faults = errors.Join(faults, settings.IsRevision("Refused", number), assert.Text("Refused", reason))
-	}
-	for _, number := range a.Removed {
-		faults = errors.Join(faults, settings.IsRevision("Removed", number))
-	}
-	return faults
+	waiting := toNumbers(numbers)
+	return waiting, isRising("waiting", waiting)
 }
 
 // Results are the changes that got their final result now.
@@ -156,39 +146,33 @@ type Results struct {
 	Failed  []settings.RevisionNumber
 }
 
-// StoreAnswer stores refusals and results in one transaction. A second call with the same answer changes nothing.
-//
-// A refusal comes first. The result `failed` needs a later answer that the revision is gone from each mail server:
-// otherwise its values could be in use again after a restart.
-func (s *Store) StoreAnswer(ctx context.Context, answer Answer) (Results, error) {
-	if err := answer.check(); err != nil {
-		return Results{}, err
-	}
+// StoreResults decides with the last report of each registered server, in one transaction. With the same reports, a second call changes nothing.
+func (s *Store) StoreResults(ctx context.Context) (Results, error) {
 	var results Results
 	err := s.database.Write(ctx, func(ctx context.Context, sender *postgres.Sender) error {
 		q := queries.New(sender)
-		for number, reason := range answer.Refused {
-			if _, err := q.StoreRefusal(ctx, queries.StoreRefusalParams{Reason: reason, RevisionNumber: int64(number)}); err != nil {
-				return fmt.Errorf("store the refusal of %d: %w", number, err)
-			}
+		// Before any read: otherwise a change could count as applied while a server with an older revision registers.
+		if err := q.LockResults(ctx); err != nil {
+			return fmt.Errorf("lock: %w", err)
+		}
+		if _, err := q.StoreRefusals(ctx); err != nil {
+			return fmt.Errorf("store the refusals: %w", err)
 		}
 		if _, err := q.StoreRefusedBases(ctx); err != nil {
 			return fmt.Errorf("store the refusals of later revisions: %w", err)
 		}
-		removed := make([]int64, 0, len(answer.Removed))
-		for _, number := range answer.Removed {
-			removed = append(removed, int64(number))
-		}
-		failed, err := q.StoreFailed(ctx, removed)
+		failed, err := q.StoreFailed(ctx)
 		if err != nil {
 			return fmt.Errorf("store the failed changes: %w", err)
 		}
-		var applied []int64
-		if answer.Used > 0 {
-			if applied, err = q.StoreApplied(ctx, int64(answer.Used)); err != nil {
-				return fmt.Errorf("store the applied changes: %w", err)
-			}
+		// A refused revision without a result holds back each later one. So "failed" comes first.
+		applied, err := q.StoreApplied(ctx)
+		if err != nil {
+			return fmt.Errorf("store the applied changes: %w", err)
 		}
+		// The answer of an INSERT has no promised order.
+		slices.Sort(applied)
+		slices.Sort(failed)
 		results = Results{Applied: toNumbers(applied), Failed: toNumbers(failed)}
 		return results.check()
 	})
@@ -198,7 +182,10 @@ func (s *Store) StoreAnswer(ctx context.Context, answer Answer) (Results, error)
 // check tests the results before the end of their transaction. A change has only one final result.
 func (r Results) check() error {
 	isApplied := func(number settings.RevisionNumber) bool { return slices.Contains(r.Applied, number) }
-	return assert.Parameter("Failed", !slices.ContainsFunc(r.Failed, isApplied), "use only changes without the result applied")
+	return errors.Join(
+		isRising("Applied", r.Applied),
+		isRising("Failed", r.Failed),
+		assert.Parameter("Failed", !slices.ContainsFunc(r.Failed, isApplied), "use only changes without the result applied"))
 }
 
 func optional(number *int64) settings.RevisionNumber {

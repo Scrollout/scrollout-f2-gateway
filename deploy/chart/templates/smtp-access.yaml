@@ -1,6 +1,6 @@
 {{- $labels := include "f2.labels" . }}
 {{- $image := required "Set images.smtp-access" (index .Values.images "smtp-access") }}
-{{- include "f2.localVolumes" (dict "context" . "servers" .Values.mailServers "name" "settings-copy" "claim" "settings-copy-smtp-access" "size" "1Gi") }}
+{{- include "f2.localVolumes" (dict "context" . "servers" (include "f2.eachMailServer" (dict "context" . "value" "name") | fromJsonArray) "name" "settings-copy" "claim" "settings-copy-smtp-access" "size" "1Gi") }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -15,12 +15,13 @@ metadata:
   name: smtp-access
   labels: {{- $labels | nindent 4 }}
 spec:
+  # Each mail server uses only its own pod.
+  internalTrafficPolicy: Local
   selector: { app: smtp-access }
   ports:
     - { name: tcp-policy, port: 10031 }
     - { name: tcp-socketmap, port: 10032 }
     - { name: http-messages, port: 8080 }
-    - { name: http-state, port: 8081 }
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -29,7 +30,7 @@ metadata:
   labels: {{- $labels | nindent 4 }}
 spec:
   serviceName: smtp-access
-  replicas: {{ len .Values.mailServers }}
+  replicas: {{ include "f2.mailServers" . | fromJsonArray | len }}
   selector: {{- include "f2.pods" "smtp-access" | nindent 4 }}
   template:
     metadata:
@@ -47,10 +48,11 @@ spec:
           env:
             - { name: F2_SETTINGS_SOURCE, value: "http://config-read.{{ .Release.Namespace }}.svc:8081" }
             - { name: F2_SETTINGS_FOLDER, value: /settings }
+            - { name: F2_SERVER_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+            - { name: F2_REPORTS_ADDRESS, value: "http://config-write.{{ .Release.Namespace }}.svc:8081" }
             - { name: F2_POLICY_PORT, value: "10031" }
             - { name: F2_SOCKETMAP_PORT, value: "10032" }
             - { name: F2_MESSAGE_SETTINGS_PORT, value: "8080" }
-            - { name: F2_STATE_PORT, value: "8081" }
             - { name: F2_HEALTH_PORT, value: "8082" }
           readinessProbe: { httpGet: { path: /readyz, port: 8082 }, periodSeconds: 2 }
           # Postfix waits up to 100 s for a frozen process, so Kubernetes replaces it earlier.

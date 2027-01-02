@@ -38,6 +38,11 @@ func (s *source) Revision(_ context.Context, number Number) ([]byte, error) {
 	return []byte(s.content[number]), errors.Join(s.away, s.revisionAway)
 }
 
+// noReports is a control plane that takes each report.
+type noReports struct{}
+
+func (noReports) Report(context.Context, State) error { return nil }
+
 func revision(number, base Number) string {
 	baseText := ""
 	if base != 0 {
@@ -68,7 +73,7 @@ func start(t *testing.T, path string, from *source) *server {
 	folder, err := OpenFolder(path)
 	expect.NoError(t, err)
 	t.Cleanup(func() { _ = folder.Close() })
-	revisions, err := Open(t.Context(), slog.New(slog.DiscardHandler), folder, from)
+	revisions, err := Open(t.Context(), slog.New(slog.DiscardHandler), folder, from, noReports{})
 	expect.NoError(t, err)
 	return &server{revisions, folder, path, from}
 }
@@ -639,7 +644,7 @@ func TestARevisionInUseAfterAStartStaysAfterAPowerFailure(t *testing.T) {
 		}
 		return nil
 	})
-	again, err := Open(t.Context(), slog.New(slog.DiscardHandler), folder, from)
+	again, err := Open(t.Context(), slog.New(slog.DiscardHandler), folder, from, noReports{})
 	expect.NoError(t, err)
 	used := again.State().Current
 
@@ -681,7 +686,7 @@ func TestTheServerAsksSoonAfterTheControlPlaneReturns(t *testing.T) {
 			defer func() { _ = folder.Close() }()
 			client := expect.Must(NewClient("http://config-read.example"))
 			client.http.Transport = returning{newSource(1), time.Now().Add(time.Minute)}
-			s, err := Open(t.Context(), slog.New(slog.DiscardHandler), folder, client)
+			s, err := Open(t.Context(), slog.New(slog.DiscardHandler), folder, client, noReports{})
 			expect.NoError(t, err)
 			ctx, stop := context.WithTimeout(t.Context(), time.Minute+2*time.Second+time.Millisecond)
 			defer stop()

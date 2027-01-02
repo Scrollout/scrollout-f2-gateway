@@ -18,8 +18,12 @@ export interface Change {
   readonly action: "add" | "change";
   readonly oldValues?: DomainSettings;
   readonly newValues: DomainSettings;
-  readonly result: "waiting" | "applied" | "failed";
+  readonly result: "waiting" | "appliedInPart" | "applied" | "failed";
   readonly reason?: string;
+  /** Only with the result `failed`: the servers that refused the change. */
+  readonly refusedBy?: readonly string[];
+  /** The servers that did not confirm the change and did not refuse it. Always with `appliedInPart`, later also with `waiting`. */
+  readonly missingServers?: readonly string[];
   readonly finishedAt?: string;
 }
 
@@ -74,7 +78,7 @@ export class SettingsApi {
     return ((await answer.json()) as { changes: Change[] }).changes;
   }
 
-  /** Waits for the result of a change. It throws if the result comes later than `applyLimit` after the save. */
+  /** Waits for the final result of a change. "Applied in part" is not final. It throws if the result comes later than `applyLimit` after the save. */
   async result(location: string, saved: number): Promise<Change> {
     for (;;) {
       // oxlint-disable-next-line no-await-in-loop -- each question comes after the answer before it.
@@ -85,7 +89,7 @@ export class SettingsApi {
       if (time > applyLimit) {
         throw new Error(`${location}: "${change.result}" ${time} ms after the save, the limit is ${applyLimit} ms (FR-051, SC-011)`);
       }
-      if (change.result !== "waiting") {
+      if (change.result === "applied" || change.result === "failed") {
         return change;
       }
       // oxlint-disable-next-line no-await-in-loop -- as above.

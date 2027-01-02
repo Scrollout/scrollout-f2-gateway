@@ -9,9 +9,8 @@ postgresql:
   # Kubernetes name of the server with the data. It needs the folder /var/lib/f2/database.
   server: ""
 
-# One address of the server for each network. Port 25 opens only on `mail`, port 443 only on `admin`.
+# The address of the server on the admin network. Port 443 opens only there.
 addresses:
-  mail: ""
   admin: ""
 
 # Host names on the admin network.
@@ -35,7 +34,10 @@ envoyProxy:
 keycloak:
   enabled: false
 
-# Kubernetes names of the mail servers. Each one needs the folders /var/lib/f2/settings-copy and /var/lib/f2/mail-queue.
+# The mail servers, e.g. [{ name: server-1, address: 192.0.2.11 }]. At least one.
+# `name` is the Kubernetes name of the server. `address` is its own address on the mail network: port 25 opens only there.
+# Each server needs the folders /var/lib/f2/settings-copy and /var/lib/f2/mail-queue.
+# The number of a server in this list belongs to its folders. So add a new server at the end, and do not change the order.
 mailServers: []
 
 # How the tokens of the provider look. A company provider and Keycloak differ only here.

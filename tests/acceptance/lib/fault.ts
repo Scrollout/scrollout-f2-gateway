@@ -1,45 +1,45 @@
-import { kubectl, runIn, startPart, stopPart } from "./system.ts";
+import { kubectl, runIn, runOn, startPart, stopPart, type Server } from "./system.ts";
 
-/** The settings copy of `smtp-access` on the node. */
+/** The settings copy of `smtp-access` on each server. */
 const folders = ["/var/lib/f2/settings-copy", "/var/lib/f2/settings-copy/revisions"];
 
-/** A real disk fault: each write of `smtp-access` fails, so it refuses each new revision. */
-export async function breakSettingsDisk(): Promise<void> {
-  void await runIn("node", ["chattr", "+i", ...folders]);
+/** A real disk fault: each write of `smtp-access` fails, so this server refuses each new revision. */
+export async function breakSettingsDisk(server: Server = "f2"): Promise<void> {
+  void await runOn(server, ["chattr", "+i", ...folders]);
 }
 
 /** Ends the fault. It does nothing if there is none. */
-export async function repairSettingsDisk(): Promise<void> {
-  void await runIn("node", ["chattr", "-i", ...folders]);
+export async function repairSettingsDisk(server: Server = "f2"): Promise<void> {
+  void await runOn(server, ["chattr", "-i", ...folders]);
 }
 
 const [copy] = folders;
 
 /** Removes the settings copy, as on a new mail server. `smtp-access` must not run. */
-export async function removeSettingsCopy(): Promise<void> {
-  void await runIn("node", ["sh", "-c", `rm -rf ${copy}/revisions ${copy}/current.json`]);
+export async function removeSettingsCopy(server: Server = "f2"): Promise<void> {
+  void await runOn(server, ["sh", "-c", `rm -rf ${copy}/revisions ${copy}/current.json`]);
 }
 
 const earlierCopy = "/var/lib/f2/earlier-settings-copy";
 
 /** Keeps the settings copy of now for `returnToEarlierSettings`. */
-export async function keepSettingsCopy(): Promise<void> {
-  void await runIn("node", ["sh", "-c", `rm -rf ${earlierCopy} && cp -a ${copy} ${earlierCopy}`]);
+export async function keepSettingsCopy(server: Server = "f2"): Promise<void> {
+  void await runOn(server, ["sh", "-c", `rm -rf ${earlierCopy} && cp -a ${copy} ${earlierCopy}`]);
 }
 
-/** `smtp-access` uses the kept settings again. Without `config-read`, it gets no newer ones. */
-export async function returnToEarlierSettings(): Promise<void> {
+/** `smtp-access` uses the kept settings of this server again. Without `config-read`, it gets no newer ones. */
+export async function returnToEarlierSettings(server: Server = "f2"): Promise<void> {
   await stopPart("config-read");
   await stopPart("smtp-access");
-  await removeSettingsCopy();
-  void await runIn("node", ["sh", "-c", `cp -a ${earlierCopy}/. ${copy}/ && rm -rf ${earlierCopy}`]);
+  await removeSettingsCopy(server);
+  void await runOn(server, ["sh", "-c", `cp -a ${earlierCopy}/. ${copy}/ && rm -rf ${earlierCopy}`]);
   await startPart("smtp-access");
 }
 
 /** Changes one byte in the content of each revision of the copy. `smtp-access` must not run. */
-export async function damageSettingsCopy(): Promise<void> {
+export async function damageSettingsCopy(server: Server = "f2"): Promise<void> {
   const change = 'printf "#" | dd of="$file" bs=1 seek=100 conv=notrunc 2>/dev/null';
-  void await runIn("node", ["sh", "-c", `for file in ${copy}/revisions/*.json; do ${change} || exit 1; done`]);
+  void await runOn(server, ["sh", "-c", `for file in ${copy}/revisions/*.json; do ${change} || exit 1; done`]);
 }
 
 const queue = "/var/lib/f2/mail-queue";
@@ -71,7 +71,7 @@ async function patchFilter(volume: object, mount: object): Promise<void> {
     volumes: [{ name: slowCheck, ...volume }],
     containers: [{ name: "content-filter", volumeMounts: [{ mountPath: `/etc/rspamd/${rulesFile}`, ...mount }] }],
   };
-  void await kubectl(["patch", "deployment/content-filter", "--patch", JSON.stringify({ spec: { template: { spec: pod } } })]);
+  void await kubectl(["patch", "daemonset/content-filter", "--patch", JSON.stringify({ spec: { template: { spec: pod } } })]);
 }
 
 /** Gives the filter one more check, which never ends. */

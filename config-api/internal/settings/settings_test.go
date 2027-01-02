@@ -240,7 +240,7 @@ func TestParseRevisionNumber(t *testing.T) {
 
 func TestParseApplyResult(t *testing.T) {
 	t.Parallel()
-	for _, text := range []string{"waiting", "applied", "failed"} {
+	for _, text := range []string{"waiting", "appliedInPart", "applied", "failed"} {
 		if got, err := ParseApplyResult(text); err != nil || string(got) != text {
 			t.Errorf("%q → %q, %v", text, got, err)
 		}

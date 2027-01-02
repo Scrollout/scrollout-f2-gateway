@@ -8,3 +8,18 @@ deployment:
   envoyGateway:
     resources:
       requests: { cpu: 20m, memory: 64Mi }
+  # install.sh sets the number of instances: one for each mail server.
+  pod:
+    # Each instance is on another server.
+    topologySpreadConstraints:
+      - topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        maxSkew: 1
+        labelSelector: { matchLabels: { control-plane: envoy-gateway } }
+        # An update counts the new pods without the old ones.
+        matchLabelKeys: [pod-template-hash]
+    # An instance stays on its server, also while the server is away. The taint is for a server that runs only the mail pods.
+    tolerations:
+      - { key: scrollout-f2/mail-server-only, operator: Exists, effect: NoSchedule }
+      - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute }
+      - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute }

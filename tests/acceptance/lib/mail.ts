@@ -1,13 +1,14 @@
 import { expect } from "@playwright/test";
-import { kubectl, runIn, system, type Container, type TestClient } from "./system.ts";
+import { kubectl, runIn, servers, type Container, type Server, type TestClient } from "./system.ts";
 import type { SmtpRequest, SmtpResult } from "./smtp-client.ts";
 
-export type Mail = Omit<SmtpRequest, "host">;
+/** Without the name of a server, the mail goes to the first one. */
+export type Mail = Omit<SmtpRequest, "host"> & { readonly server?: Server };
 export type NextHop = Extract<Container, "next-hop-1" | "next-hop-2" | "next-hop-plain" | "outside-mail">;
 
 /** Sends messages to the gateway from a client on the mail network, all at the same time. */
 export async function sendMails(mails: readonly Mail[], client: TestClient = "client-1"): Promise<SmtpResult[]> {
-  const requests: SmtpRequest[] = mails.map((mail) => ({ host: system.mailAddress, ...mail }));
+  const requests: SmtpRequest[] = mails.map(({ server = "f2", ...mail }) => ({ host: servers[server].mailAddress, ...mail }));
   const output = await runIn(client, ["node", "/tests/lib/smtp-client.ts"], {
     input: JSON.stringify(requests),
     timeout: 180_000,

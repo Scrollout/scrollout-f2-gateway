@@ -28,6 +28,10 @@ jobs:
           - control-plane
           - login domains accessibility deliver networks
           - filter failed-apply helpers queue load
+          # The runner of this line has two mail servers. All parts that need them are here.
+          - server-networks
+    env:
+      MAIL_SERVERS: ${{ startsWith(matrix.parts, 'server-networks') && '2' || '1' }}
     timeout-minutes: 85
     steps:
       - name: Check out the gateway repository
@@ -43,9 +47,18 @@ jobs:
           docker version
           docker compose version
 
+      # Linux permits 128 by default, and start.sh asks for this number. A higher limit stays as it is.
+      - name: Raise the limit of inotify instances for two mail servers
+        if: ${{ env.MAIL_SERVERS == '2' }}
+        run: |
+          needed=256
+          present=$(cat /proc/sys/fs/inotify/max_user_instances)
+          echo "The limit is ${present}."
+          if ((present < needed)); then sudo sysctl "fs.inotify.max_user_instances=${needed}"; fi
+
       - name: Build the images and start the complete system
         timeout-minutes: 30
-        run: make start
+        run: make start MAIL_SERVERS="${MAIL_SERVERS:?}"
 
       # This limit is shorter than the one of the job, so the steps after it still run.
       - name: Run the acceptance tests of this runner

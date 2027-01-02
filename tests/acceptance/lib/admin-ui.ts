@@ -69,6 +69,21 @@ export function resultOf(page: Page): Locator {
   return page.getByRole("status").filter({ hasText: /\b(?:waiting|applied|failed)\b/u });
 }
 
+/** The smallest element with the word of a result, and nothing else than its icon. */
+function wordOf(place: Locator): Locator {
+  return place.getByText(/^\P{L}*(?:waiting|applied in part|applied|failed)$/u);
+}
+
+/** The exact word after the icon: "applied in part" is not "applied". */
+function exactly(result: "applied" | "failed"): RegExp {
+  return new RegExp(`^\\P{L}*${result}$`, "u");
+}
+
+/** Waits until the result in an element is exactly this word. */
+export async function expectWord(place: Locator, result: "applied" | "failed", options: { readonly timeout?: number } = {}): Promise<void> {
+  await expect(wordOf(place)).toHaveText(exactly(result), options);
+}
+
 /** Saves the form of a valid change. It shows "waiting" at first (FR-027), then the result in time (FR-051). */
 export async function saveAndWait(page: Page, domain: string, result: "applied" | "failed"): Promise<void> {
   const saved = Date.now();
@@ -85,12 +100,12 @@ export async function expectChangePage(page: Page, domain: string): Promise<void
 
 export async function expectResult(page: Page, result: "applied" | "failed", saved: number): Promise<void> {
   await expect
-    .poll(async () => await resultOf(page).textContent(), {
+    .poll(async () => await wordOf(resultOf(page)).textContent(), {
       message: `"${result}" within 5 seconds after the save (FR-051, SC-011)`,
       intervals: [100],
       timeout: Math.max(1, applyLimit - (Date.now() - saved)),
     })
-    .toMatch(new RegExp(`\\b${result}\\b`, "u"));
+    .toMatch(exactly(result));
 }
 
 /** The entry of a domain in the list. */

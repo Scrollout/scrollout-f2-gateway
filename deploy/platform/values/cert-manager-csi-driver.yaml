@@ -2,3 +2,6 @@ app:
   driver:
     # The service account of the pod asks for its certificate, not the driver.
     useTokenRequest: true
+# mta-in gets its certificate from the driver on its own server, also on a server that runs only the mail pods.
+tolerations:
+  - { key: scrollout-f2/mail-server-only, operator: Exists, effect: NoSchedule }

@@ -7,8 +7,8 @@ import (
 // isValid has a rule for each type that a query uses. A new type needs its own rule.
 func isValid(value any) bool {
 	switch value := value.(type) {
-	case nil:
-		// NULL.
+	case nil, bool:
+		// nil is NULL.
 		return true
 	case string:
 		return value != ""

@@ -8,6 +8,7 @@ const subjects = {
   accessibility: "WCAG rules on each page, with keyboard, small screens and screen reader texts",
   deliver: "Mail from the internet to the next hop of its domain, and rejected recipients",
   networks: "Open ports, separate networks, TLS versions and certificates",
+  "server-networks": "Two mail servers: port 25 only on the own address, and a separate network for each proxy",
   filter: "Spam levels, hidden texts and links, messages that the filter cannot read, size limit",
   "failed-apply": "A settings change that fails: mail continues with the settings before it",
   helpers: "A stopped or frozen helper: no mail is accepted without its check",
@@ -19,7 +20,7 @@ const subjects = {
 type Part = keyof typeof subjects;
 
 /** Parts that do not stop or change a helper. They run in parallel. */
-const parallelParts: readonly Part[] = ["login", "domains", "accessibility", "deliver", "networks"];
+const parallelParts: readonly Part[] = ["login", "domains", "accessibility", "deliver", "networks", "server-networks"];
 
 /** Parts that stop or change a helper, or that need the complete machine. They run one after the other, after the parallel parts. */
 const serialParts: readonly Part[] = ["filter", "failed-apply", "helpers", "queue", "control-plane", "load"];

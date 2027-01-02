@@ -148,6 +148,8 @@ linters:
               desc: a feature does not import another feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply
               desc: a feature does not import another feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/servers
+              desc: a feature does not import another feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/api
               desc: a feature does not import another feature
         config-api-changes:
@@ -157,6 +159,8 @@ linters:
               desc: a feature does not import another feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply
               desc: a feature does not import another feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/servers
+              desc: a feature does not import another feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/api
               desc: a feature does not import another feature
         config-api-apply:
@@ -165,6 +169,19 @@ linters:
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/login
               desc: a feature does not import another feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes
+              desc: a feature does not import another feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/servers
+              desc: a feature does not import another feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/api
+              desc: a feature does not import another feature
+        config-api-servers:
+          files: ["**/config-api/internal/servers/**", "!$test"]
+          deny:
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/login
+              desc: a feature does not import another feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes
+              desc: a feature does not import another feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply
               desc: a feature does not import another feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/api
               desc: a feature does not import another feature
@@ -176,6 +193,8 @@ linters:
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/changes
               desc: the code for several features does not import a feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/apply
+              desc: the code for several features does not import a feature
+            - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/servers
               desc: the code for several features does not import a feature
             - pkg: github.com/Scrollout/scrollout-f2-gateway/config-api/internal/api
               desc: the code for several features does not import a feature
