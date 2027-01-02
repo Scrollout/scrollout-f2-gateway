@@ -1,0 +1,5 @@
+# The second values file of the local test system with two servers. It replaces the list in values.yaml.
+# The order ties each server to its volumes, so the first server stays the first one.
+mailServers:
+  - { name: f2, address: 172.30.25.10 }
+  - { name: f2-2, address: 172.30.25.11 }

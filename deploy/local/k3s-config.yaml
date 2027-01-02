@@ -6,6 +6,8 @@ flannel-iface: admin0
 tls-san: [node]
 write-kubeconfig: /kubeconfig/config
 write-kubeconfig-mode: "0644"
+# The second node joins with this token. It gives no right to join as a server.
+agent-token-file: /join-token/token
 
 # Kubernetes Secrets are encrypted on the disk.
 secrets-encryption: true

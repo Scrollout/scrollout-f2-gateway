@@ -7,6 +7,7 @@ import { faultsOf } from "./lib/accessibility.ts";
 import {
   adminUi,
   expectChangePage,
+  expectWord,
   field,
   logInNewAdministrator,
   openDomain,
@@ -113,7 +114,7 @@ test("a waiting change is applied after a stop of the control plane (3.7, FR-030
   await startPart("smtp-access");
   await expectApplied();
   const entry = await openEntry(page, domain);
-  await expect(entry).toContainText("applied");
+  await expectWord(entry, "applied");
   await expect(entry).toContainText(after.nextHop);
   await expectDelivery(domain, "next-hop-2");
 });
@@ -161,7 +162,7 @@ test("after 60 seconds without an answer of the gateway, the page says so (FR-03
   await expect(note).toBeVisible();
 
   await startPart("smtp-access");
-  await expect(resultOf(page)).toContainText("applied", { timeout: 30_000 });
+  await expectWord(resultOf(page), "applied", { timeout: 30_000 });
   await expect(note).toBeHidden();
   await expectDelivery(domain, "next-hop-2");
 });
@@ -337,5 +338,5 @@ test("while the identity provider is down, an open session works until its token
   await expect(page).toHaveURL(`${adminUi}/domains/${domain}`);
   await expect(field(page, "Next hop")).toHaveValue(before.nextHop);
   const entry = await openEntry(page, domain);
-  await expect(entry).toContainText("applied");
+  await expectWord(entry, "applied");
 });

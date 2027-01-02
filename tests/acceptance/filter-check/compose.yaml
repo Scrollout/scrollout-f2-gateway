@@ -1,6 +1,6 @@
 # The mail path without Kubernetes: Postfix, smtp-access and Rspamd. Their ports are others than in the Helm chart,
-# so this check fails if a port is fixed in a program or an image. The container "check" sends the mail, and plays config-read.
-# It also stands between Rspamd and smtp-access, and compares each call with the contract.
+# so this check fails if a port is fixed in a program or an image. The container "check" sends the mail, and plays config-read and config-write.
+# It also stands between Rspamd and smtp-access. It compares each call to config-write or smtp-access with the contract.
 name: f2-filter-check
 
 networks:
@@ -15,10 +15,12 @@ services:
     environment:
       F2_SETTINGS_SOURCE: "http://config-read:8081"
       F2_SETTINGS_FOLDER: /settings
+      # The same name as in other-services.ts.
+      F2_SERVER_NAME: mail-1.f2.test
+      F2_REPORTS_ADDRESS: "http://config-write:20081"
       F2_POLICY_PORT: "20031"
       F2_SOCKETMAP_PORT: "20032"
       F2_MESSAGE_SETTINGS_PORT: "20080"
-      F2_STATE_PORT: "20081"
       F2_HEALTH_PORT: "20082"
     user: "65532"
     tmpfs: ["/settings:uid=65532,gid=65532,mode=0700"]
@@ -55,4 +57,4 @@ services:
       - ../../../contracts:/contracts:ro
       - ${F2_COLLECTIONS:?}:/collections:ro
       - ${F2_OUTPUT:?}:/output
-    networks: { default: { aliases: [config-read, message-settings.f2.test] } }
+    networks: { default: { aliases: [config-read, config-write, message-settings.f2.test] } }

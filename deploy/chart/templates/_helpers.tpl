@@ -313,9 +313,28 @@ annotations: { checksum/identity-provider-ca: {{ sha256sum . }} }
 {{- end }}
 {{- end }}
 
+{{/* The mail servers as JSON. Each template gets them from here, so none accepts another form. */}}
+{{- define "f2.mailServers" -}}
+{{- $form := "Set mailServers to a list with name and address" }}
+{{- $servers := .Values.mailServers }}
+{{- if or (not (kindIs "slice" $servers)) (empty $servers) }}{{ fail $form }}{{ end }}
+{{- range $servers }}
+{{- if not (kindIs "map" .) }}{{ fail $form }}{{ end }}
+{{- if or (empty .name) (empty .address) }}{{ fail $form }}{{ end }}
+{{- end }}
+{{- $servers | toJson }}
+{{- end }}
+
+{{/* One value of each mail server as JSON, in order: include "f2.eachMailServer" (dict "context" . "value" "name") */}}
+{{- define "f2.eachMailServer" -}}
+{{- $values := list }}
+{{- range include "f2.mailServers" .context | fromJsonArray }}{{ $values = append $values (index . $.value) }}{{ end }}
+{{- $values | toJson }}
+{{- end }}
+
 {{/*
 One `local` volume on each server. The folder must exist there.
-include "f2.localVolumes" (dict "context" . "servers" .Values.mailServers "name" "settings-copy" "claim" "settings-copy-smtp-access" "size" "1Gi")
+include "f2.localVolumes" (dict "context" . "servers" (list "server-1") "name" "settings-copy" "claim" "settings-copy-smtp-access" "size" "1Gi")
 */}}
 {{- define "f2.localVolumes" -}}
 {{- range $i, $server := .servers }}
@@ -340,8 +359,9 @@ spec:
 {{- end }}
 {{- end }}
 
-{{/* A mail pod stays on its server, also while the server is away. */}}
+{{/* A mail pod stays on its server, also while the server is away. With the taint of F2, a server runs only the mail pods. */}}
 {{- define "f2.mailTolerations" -}}
+- { key: scrollout-f2/mail-server-only, operator: Exists, effect: NoSchedule }
 - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute }
 - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute }
 {{- end }}

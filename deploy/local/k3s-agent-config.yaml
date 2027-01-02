@@ -1,0 +1,12 @@
+node-name: f2-2
+node-ip: 172.30.43.11
+flannel-iface: admin0
+token-file: /join-token/token
+
+# Only the mail path and the platform parts of each node run here. The control plane stays on the first node.
+node-taint: ["scrollout-f2/mail-server-only=:NoSchedule"]
+
+kubelet-arg:
+  # The disk is the disk of the developer. Do not remove pods or images because other programs fill it.
+  - eviction-hard=nodefs.available<1%,imagefs.available<1%,memory.available<100Mi
+  - image-gc-high-threshold=100

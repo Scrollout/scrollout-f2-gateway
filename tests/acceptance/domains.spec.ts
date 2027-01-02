@@ -7,6 +7,7 @@ import {
   expectChangePage,
   expectResult,
   expectSummary,
+  expectWord,
   expectWrong,
   field,
   helpOf,
@@ -61,7 +62,7 @@ test("a new domain is waiting, then applied, and the list shows it (1.1, FR-010,
   await expect(entry).toContainText(nextHop1);
   // A new form has the level 5 ("Valid values"). A cell can also hold its label.
   await expect(entry.getByRole("cell", { name: /(?:^|\s)5$/u })).toBeVisible();
-  await expect(entry).toContainText("applied");
+  await expectWord(entry, "applied");
   const changes = await api.changes(domain);
   expect(changes).toHaveLength(1);
   expect(changes[0]).toMatchObject({ action: "add", newValues: valid, result: "applied" });

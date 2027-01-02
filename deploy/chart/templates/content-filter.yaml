@@ -13,16 +13,19 @@ metadata:
   name: content-filter
   labels: {{- $labels | nindent 4 }}
 spec:
+  # Each mail server uses only its own pod.
+  internalTrafficPolicy: Local
   selector: { app: content-filter }
   ports: [{ name: tcp-milter, port: 11332 }]
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: DaemonSet
 metadata:
   name: content-filter
   labels: {{- $labels | nindent 4 }}
 spec:
-  replicas: 1
+  # The new pod is ready before the old one stops.
+  updateStrategy: { type: RollingUpdate, rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } }
   selector: {{- include "f2.pods" "content-filter" | nindent 4 }}
   template:
     metadata:
@@ -38,6 +41,15 @@ spec:
         runAsGroup: 11333
         fsGroup: 11333
         seccompProfile: { type: RuntimeDefault }
+      tolerations: {{- include "f2.mailTolerations" . | nindent 8 }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: {{ include "f2.eachMailServer" (dict "context" . "value" "name") }}
       containers:
         - name: content-filter
           image: {{ $image }}

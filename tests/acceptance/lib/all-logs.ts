@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { expect } from "@playwright/test";
 import { logsOnce } from "./files.ts";
 import { isEvent, parse } from "./logs.ts";
-import { keptLogs, kubectl, run, runIn } from "./system.ts";
+import { keptLogs, kubectl, presentServers, run, runOn, servers } from "./system.ts";
 
 /** One log file of a container. */
 interface LogFile {
@@ -15,7 +15,7 @@ interface LogFile {
   readonly lines: readonly string[];
 }
 
-/** The logs of all containers on the node, also of the removed pods of F2. */
+/** The logs of all containers on each server, also of the removed pods of F2. */
 export interface AllLogs {
   /** Has one file for each log file. */
   readonly folder: string;
@@ -46,15 +46,17 @@ function nameOf(path: string): Pick<LogFile, "pod" | "container"> {
   return { pod, container };
 }
 
-/** Copies all logs from the node to the test runner. */
+/** Copies all logs from each server to the test runner. The names of the pods differ, so one folder is enough. */
 export async function readAllLogs(): Promise<AllLogs> {
   const source = await mkdtemp(join(tmpdir(), "f2-node-logs-"));
   const folder = await mkdtemp(join(tmpdir(), "f2-logs-"));
-  void await runIn("node", ["mkdir", "-p", keptLogs]);
   const script = `
     set -euo pipefail
-    docker exec f2-node-1 tar -c -C /var/log pods ${keptLogs.replace("/var/log/", "")} | tar -x -C "$1"`;
-  void await run("bash", ["-c", script, "bash", source]);
+    docker exec "$1" tar -c -C /var/log pods ${keptLogs.replace("/var/log/", "")} | tar -x -C "$2"`;
+  void await Promise.all((await presentServers("all")).map(async (server) => {
+    void await runOn(server, ["mkdir", "-p", keptLogs]);
+    void await run("bash", ["-c", script, "bash", `f2-${servers[server].container}-1`, source]);
+  }));
   // A kept file of a pod that is still there has two names. tar copies it as one file with two names too.
   const files = await Promise.all((await logsOnce(source)).map(async ({ path, text }) => {
     const lines = programLines(text);
@@ -66,16 +68,18 @@ export async function readAllLogs(): Promise<AllLogs> {
   return { folder, files };
 }
 
-/** The log of Kubernetes itself since the start of the node. The operator installs this program on a real server, so only the local one is correct. */
+/** The log of Kubernetes itself on each server since its start. The operator installs this program on a real server, so only the local one is correct. */
 export async function nodeLog(): Promise<string[]> {
-  return (await run("bash", ["-c", "docker logs f2-node-1 2>&1"])).split("\n");
+  const logs = await Promise.all((await presentServers("all")).map(async (server) =>
+    await run("bash", ["-c", 'docker logs "$1" 2>&1', "bash", `f2-${servers[server].container}-1`])));
+  return logs.flatMap((log) => log.split("\n"));
 }
 
 /** Envoy Gateway writes a line for a client that does not speak TLS. The HTTP library of Go makes this line, not Envoy Gateway. */
 export async function causeWrongHandshake(): Promise<void> {
   const place = ["--namespace", "envoy-gateway-system"];
   const address = await kubectl(["get", "pod", ...place, "--selector", "control-plane=envoy-gateway", "--output", "jsonpath={.items[0].status.podIP}"]);
-  await expect(runIn("node", ["wget", "-T", "5", "-O", "-", `http://${address}:9443/`])).rejects.toThrow("400 Bad Request");
+  await expect(runOn("f2", ["wget", "-T", "5", "-O", "-", `http://${address}:9443/`])).rejects.toThrow("400 Bad Request");
   await expect.poll(async () => await kubectl(["logs", ...place, "deployment/envoy-gateway", "--since=1m"]), { timeout: 10_000 })
     .toContain("TLS handshake error");
 }
@@ -89,7 +93,7 @@ export function linesOf(logs: AllLogs, container: string, pod = ""): string[] {
   return logs.files.filter((file) => file.container === container && file.pod.includes(pod)).flatMap((file) => file.lines);
 }
 
-/** Each container on the node that has no log file. */
+/** Each container that has no log file. */
 export async function containersWithoutLog(logs: AllLogs): Promise<string[]> {
   const output = await kubectl([
     "get",

@@ -26,14 +26,15 @@ GO_RUN := docker run --rm $(USER_ARGS) -v $(CURDIR):/src -v $(CURDIR)/.cache/go:
 	-e HOME=/cache -e GOPATH=/cache/gopath -e GOCACHE=/cache/build -e GOFLAGS=-modcacherw
 NODE_RUN := docker run --rm $(USER_ARGS) -v $(CURDIR):/src -v $(CURDIR)/.cache/npm:/cache -w /src \
 	-e HOME=/tmp -e npm_config_cache=/cache -e npm_config_update_notifier=false
-COMPOSE := docker compose --file deploy/local/compose.yaml
+# With each profile, so also with the second mail server.
+COMPOSE := docker compose --file deploy/local/compose.yaml --profile '*'
 FIND := find . \( -name node_modules -o -name .cache \) -prune -o
 
 .PHONY: help start stop remove acceptance filter-check mutation-check image-check send test check contracts \
 	check-all check-sql check-sql-text check-node check-shell check-docker check-lua check-helm check-chart check-install check-platform check-parts check-api check-tools $(GO_MODULES:%=check-go-%) $(GO_MODULES:%=mutation-check-%)
 
 help:
-	@echo "Targets: start [LAN_ADDRESS=<address>], stop, remove, check, test, acceptance [PART='<name> ...'], filter-check [STEP=<n>], mutation-check [BASE=<commit>], image-check, send TO=<address> MESSAGE=<name>, contracts"
+	@echo "Targets: start [MAIL_SERVERS=2] [LAN_ADDRESS=<address>], stop, remove, check, test, acceptance [PART='<name> ...'], filter-check [STEP=<n>], mutation-check [BASE=<commit>], image-check, send TO=<address> MESSAGE=<name>, contracts"
 	@echo "With TEST='<regular expression>', the targets test, acceptance and filter-check run only the tests or messages with a matching name."
 
 # ---------- The local system ----------

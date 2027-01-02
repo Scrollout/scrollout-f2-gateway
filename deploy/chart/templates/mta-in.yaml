@@ -1,7 +1,7 @@
 {{- $labels := include "f2.labels" . }}
 {{- $image := required "Set images.mta-in" (index .Values.images "mta-in") }}
 {{- $name := required "Set hosts.mail" .Values.hosts.mail }}
-{{- include "f2.localVolumes" (dict "context" . "servers" .Values.mailServers "name" "mail-queue" "claim" "queue-mta-in" "size" "10Gi") }}
+{{- include "f2.localVolumes" (dict "context" . "servers" (include "f2.eachMailServer" (dict "context" . "value" "name") | fromJsonArray) "name" "mail-queue" "claim" "queue-mta-in" "size" "10Gi") }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -16,6 +16,8 @@ metadata:
   name: mta-in
   labels: {{- $labels | nindent 4 }}
 spec:
+  # Each mail server uses only its own pod.
+  internalTrafficPolicy: Local
   selector: { app: mta-in }
   ports: [{ name: tcp-smtp, port: 25 }]
 ---
@@ -25,7 +27,10 @@ metadata:
   name: smtp
   labels: {{- $labels | nindent 4 }}
 spec:
-  parentRefs: [{ name: mail, sectionName: smtp }]
+  parentRefs:
+    {{- range $number, $server := include "f2.mailServers" . | fromJsonArray }}
+    - { name: mail-{{ $number }}, sectionName: smtp }
+    {{- end }}
   rules: [{ backendRefs: [{ name: mta-in, port: 25 }] }]
 ---
 # Postfix sees the address of the client, not of the proxy.
@@ -61,7 +66,7 @@ metadata:
   labels: {{- $labels | nindent 4 }}
 spec:
   serviceName: mta-in
-  replicas: {{ len .Values.mailServers }}
+  replicas: {{ include "f2.mailServers" . | fromJsonArray | len }}
   selector: {{- include "f2.pods" "mta-in" | nindent 4 }}
   template:
     metadata:

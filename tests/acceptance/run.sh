@@ -28,7 +28,8 @@ if [[ $* != networks ]]; then node lib/check-temporary-account.ts; fi
 # In a run with several parts, the part "logs" checks what the others leave.
 if (($# != 1)); then
   rm -f /tmp/f2-used-secrets
-  docker exec f2-node-1 rm -rf /var/log/f2-kept
+  servers=$(docker ps --format '{{.Names}}' | grep -xE 'f2-node(-2)?-1')
+  for server in ${servers}; do docker exec "${server}" rm -rf /var/log/f2-kept; done
 fi
 
 options=()

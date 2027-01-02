@@ -9,7 +9,7 @@ import { collections } from "./collections.ts";
 import { hostileMail } from "./hostile.ts";
 import { normalMail } from "./normal.ts";
 import { repliesTo, waitForMailPath, type Level, type Message } from "./mail-path.ts";
-import { MessageSettings, publishSettings } from "./other-services.ts";
+import { MessageSettings, publishSettings, receiveReports } from "./other-services.ts";
 import { summaryOf, type Difference, type Results } from "./summary.ts";
 import { withoutResult, withoutSettings, type WithReply } from "./temporary.ts";
 
@@ -127,6 +127,7 @@ const isLarge = (message: Message): boolean => message.text.length > 5_000_000;
 async function main(folder: string, step: number, wanted: RegExp): Promise<void> {
   // No next hop takes the mail.
   publishSettings(levels.map((level) => ({ domain: `level-${level}.example`, nextHop: { host: "mta-in", port: 9 }, spamLevel: level })));
+  const reportFaults = receiveReports();
   const settings = new MessageSettings();
   settings.listen();
   await waitForMailPath();
@@ -155,9 +156,12 @@ async function main(folder: string, step: number, wanted: RegExp): Promise<void>
   };
   print(report);
   writeFileSync("/output/summary.md", summaryOf(report));
-  const faults = settings.faults();
+  const faults = [
+    ...settings.faults().map((fault) => `Rspamd breaks the contract of the message settings: ${fault}`),
+    ...reportFaults().map((fault) => `smtp-access breaks the contract of the server reports: ${fault}`),
+  ];
   if (faults.length > 0) {
-    console.log(`\nRspamd breaks the contract of the message settings:\n${faults.join("\n")}`);
+    console.log(`\n${faults.join("\n")}`);
   }
   process.exit(report.newRefusals.length + report.delivered.length + report.temporary.wrong.length + faults.length > 0 ? 1 : 0);
 }

@@ -27,24 +27,33 @@ end_interrupted() {
   say "The last installation of ${release} did not end. It starts again."
 }
 
+# site_value <expression>: a value of the values files, before the release exists. The last file with a value wins, as in Helm.
+site_value() { yq eval-all ". as \$file ireduce ({}; . * \$file) | $1" "${files[@]}"; }
+
+# image_of <name>: prints the own image of a platform program.
+image_of() {
+  local image
+  image=$(site_value ".images.\"$1\" // \"\"")
+  if [[ -z ${image} ]]; then
+    echo "Set images.$1 in the values file. See deploy/platform/images.txt." >&2
+    return 1
+  fi
+  echo "${image}"
+}
+
 # Some platform programs write times in a wrong format. Their own images are in the values files of F2, next to those of F2.
 # own_images <release>: prints the options of Helm for them, one on each line.
 own_images() {
   local wanted=$1 name release value image
   while read -r name release value; do
     if [[ ${name} == "#" || ${release} != "${wanted}" ]]; then continue; fi
-    # The last file with a value wins, as in Helm.
-    image=$(yq eval-all ". as \$file ireduce ({}; . * \$file) | .images.\"${name}\" // \"\"" "${files[@]}")
-    if [[ -z ${image} ]]; then
-      echo "Set images.${name} in the values file. See deploy/platform/images.txt." >&2
-      return 1
-    fi
+    image=$(image_of "${name}")
     # A tag of digits only stays a text.
     printf '%s\n' --set-string "${value}.repository=${image%:*}" --set-string "${value}.tag=${image##*:}"
   done <"${here}/platform/images.txt"
 }
 
-# Downloads one platform chart, compares its checksum, and installs it.
+# install_chart <release> [<more options of Helm>]: downloads one platform chart, compares its checksum, and installs it.
 install_chart() {
   local wanted=$1 row release target chart version checksum file text images=()
   row=$(grep -E "^${wanted} " "${here}/platform/charts.txt")
@@ -65,7 +74,7 @@ install_chart() {
   if [[ -n ${text} ]]; then mapfile -t images <<<"${text}"; fi
   end_interrupted "${release}" "${target}"
   helm upgrade --install "${release}" "${file}" --namespace "${target}" --create-namespace \
-    --values "${here}/platform/values/${release}.yaml" "${images[@]}" --wait --timeout 10m >/dev/null
+    --values "${here}/platform/values/${release}.yaml" "${images[@]}" "${@:2}" --wait --timeout 10m >/dev/null
   say "${release} ${version} is ready"
 }
 
@@ -84,12 +93,26 @@ install_certificates() {
   wait "${driver}"
 }
 
-# The three groups do not depend on each other.
+# The cluster DNS can run on another server. So each server gets a DNS cache, which asks the DNS servers of the site itself.
+# The pods ask the address of the cluster DNS, and the cache listens there too. 169.254.20.10 is its own address in the manifest of Kubernetes.
+install_dns_cache() {
+  local image address
+  image=$(image_of k8s-dns-node-cache)
+  address=$(kubectl --namespace kube-system get service kube-dns --output jsonpath='{.spec.clusterIP}')
+  sed -e "s/__PILLAR__LOCAL__DNS__/169.254.20.10/g" -e "s/__PILLAR__DNS__SERVER__/${address}/g" -e "s/__PILLAR__DNS__DOMAIN__/cluster.local/g" \
+    -e "s|image: registry\.k8s\.io/.*|image: ${image}|" "${here}/platform/node-local-dns.yaml" | kubectl apply --filename - >/dev/null
+  kubectl --namespace kube-system rollout status daemonset node-local-dns --timeout=5m >/dev/null
+  say "node-local-dns is ready"
+}
+
+# The four groups do not depend on each other.
 install_platform() {
   local pids=() pid
   install_mesh & pids+=($!)
   install_certificates & pids+=($!)
-  install_chart envoy-gateway & pids+=($!)
+  # A proxy that restarts gets its route from an instance of Envoy Gateway.
+  install_chart envoy-gateway --set deployment.replicas="${mail_servers}" & pids+=($!)
+  install_dns_cache & pids+=($!)
   for pid in "${pids[@]}"; do wait "${pid}"; done
 }
 
@@ -111,15 +134,32 @@ create_missing_secrets() {
 }
 
 # Envoy Gateway changes the proxies only after the end of "helm upgrade". Until then, the old ones are ready, and their gateways too.
-# So this waits until both proxies have the number of the new release, and then until each pod is replaced.
-# An old pod has 6 minutes to end its connections.
-wait_for_proxies() {
-  local revision proxies=(--selector "gateway.envoyproxy.io/owning-gateway-namespace=${namespace}")
-  revision=$(helm get metadata f2 --namespace "${namespace}" --output json | jq --raw-output .revision)
-  kubectl --namespace envoy-gateway-system wait daemonset "${proxies[@]}" \
-    --for=jsonpath='{.metadata.annotations.f2-release}'="${revision}" --timeout=2m >/dev/null
-  kubectl --namespace envoy-gateway-system rollout status daemonset "${proxies[@]}" --timeout=10m >/dev/null
+# So this waits until the proxy has the number of the new release, and then until each pod is replaced.
+# wait_for_proxy <number of the release> <Gateway>
+wait_for_proxy() {
+  local proxy=(--selector "gateway.envoyproxy.io/owning-gateway-namespace=${namespace},gateway.envoyproxy.io/owning-gateway-name=$2")
+  kubectl --namespace envoy-gateway-system wait daemonset "${proxy[@]}" \
+    --for=jsonpath='{.metadata.annotations.f2-release}'="$1" --timeout=2m >/dev/null
+  kubectl --namespace envoy-gateway-system rollout status daemonset "${proxy[@]}" --timeout=10m >/dev/null
 }
+
+# The admin proxy, and one proxy for each mail server. One wait for all of them would not see an absent one.
+wait_for_proxies() {
+  local revision number pids=() pid
+  revision=$(helm get metadata f2 --namespace "${namespace}" --output json | jq --raw-output .revision)
+  wait_for_proxy "${revision}" admin & pids+=($!)
+  for ((number = 0; number < mail_servers; number++)); do
+    wait_for_proxy "${revision}" "mail-${number}" & pids+=($!)
+  done
+  for pid in "${pids[@]}"; do wait "${pid}"; done
+}
+
+# The platform needs this number before the chart of F2 checks the list.
+mail_servers=$(site_value '.mailServers | select(tag == "!!seq") | length')
+if ((${mail_servers:-0} == 0)); then
+  echo "Set mailServers in the values file, to a list with name and address." >&2
+  exit 1
+fi
 
 kubectl create namespace "${namespace}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # The mesh encrypts the calls between all parts of F2.
@@ -132,7 +172,8 @@ create_missing_secrets
 say "Installing Scrollout F2"
 end_interrupted f2 "${namespace}"
 helm upgrade --install f2 "${here}/chart" --namespace "${namespace}" "${values[@]}" --wait --wait-for-jobs --timeout 10m >/dev/null
-kubectl --namespace "${namespace}" wait --for=condition=Programmed gateway --all --timeout=2m >/dev/null
+# A Gateway is ready only with a ready proxy. A new proxy for a used port starts after the end of the old one, which has 6 minutes to end its connections.
+kubectl --namespace "${namespace}" wait --for=condition=Programmed gateway --all --timeout=10m >/dev/null
 wait_for_proxies
 say "All parts are ready"
 

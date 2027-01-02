@@ -7,6 +7,7 @@ import {
   adminUi,
   expectChangePage,
   expectResult,
+  expectWord,
   field,
   logInNewAdministrator,
   logOutButton,
@@ -148,7 +149,7 @@ test("waiting and applied change (FR-014, FR-015, FR-016, Q-16)", async ({ page 
   await check(page, "waiting");
   await page.unroute(result);
   await reloadPage(page);
-  await expect(resultOf(page)).toContainText("applied");
+  await expectWord(resultOf(page), "applied");
   await check(page, "applied");
 });
 

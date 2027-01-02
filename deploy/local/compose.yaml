@@ -1,4 +1,4 @@
-# The local test system: one K3s node, two networks, and the servers that play the outside world.
+# The local test system: one or two K3s nodes, two networks, and the servers that play the outside world.
 name: f2
 
 networks:
@@ -13,6 +13,23 @@ volumes:
   # The local volumes of the mail server: settings copy and mail queue.
   node-volumes:
   kubeconfig:
+  # The second node joins the cluster with the token in it.
+  join-token:
+  # The same for the second node.
+  node-2-data:
+  node-2-volumes:
+  # Kubernetes accepts the name of the node again only with this password.
+  node-2-password:
+
+x-node: &node
+  image: rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a
+  # start.sh sets the checksum of the files of the nodes. A changed file creates the container again, because K3s reads them only at its start.
+  labels: { f2.node-files: "${F2_NODE_FILES:-}" }
+  # A Kubernetes node mounts file systems and sets packet filters.
+  privileged: true
+  restart: unless-stopped
+  entrypoint: [/bin/sh, /etc/f2/start-node.sh]
+  tmpfs: [/run, /var/run]
 
 x-next-hop: &next-hop
   image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
@@ -32,15 +49,10 @@ x-test-client: &test-client
 
 services:
   node:
-    image: rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a
+    <<: *node
     hostname: f2
-    # start.sh sets the checksum of the three files below. A changed file creates the container again, because K3s reads them only at its start.
-    labels: { f2.node-files: "${F2_NODE_FILES:-}" }
-    # A Kubernetes node mounts file systems and sets packet filters.
-    privileged: true
-    restart: unless-stopped
-    entrypoint: [/bin/sh, /etc/f2/start-node.sh]
-    tmpfs: [/run, /var/run]
+    # firewall.sh and start-node.sh read these values.
+    environment: { F2_NODE_ROLE: server, F2_MAIL_ADDRESS: 172.30.25.10, F2_ADMIN_ADDRESS: 172.30.43.10, F2_OTHER_NODE: 172.30.43.11 }
     healthcheck:
       test: [CMD, kubectl, --kubeconfig, /kubeconfig/config, wait, --for=condition=Ready, node/f2, --timeout=1s]
       start_period: 180s
@@ -58,7 +70,42 @@ services:
       - node-data:/var/lib/rancher/k3s
       - node-volumes:/var/lib/f2
       - kubeconfig:/kubeconfig
+      - join-token:/join-token
       - ./k3s-config.yaml:/etc/rancher/k3s/config.yaml:ro
+      - ./firewall.sh:/etc/f2/firewall.sh:ro
+      - ./start-node.sh:/etc/f2/start-node.sh:ro
+
+  # Only for `make start MAIL_SERVERS=2`: a second mail server, without the control plane.
+  node-2:
+    <<: *node
+    profiles: [two-servers]
+    hostname: f2-2
+    environment: { F2_NODE_ROLE: agent, F2_MAIL_ADDRESS: 172.30.25.11, F2_ADMIN_ADDRESS: 172.30.43.11, F2_OTHER_NODE: 172.30.43.10 }
+    # The first node writes the token.
+    depends_on: { node: { condition: service_healthy } }
+    healthcheck:
+      # After a restart, Kubernetes shows the old state of the node for some time. So the kubelet must answer too.
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -O /dev/null http://127.0.0.1:10248/healthz &&
+          kubectl --kubeconfig /var/lib/rancher/k3s/agent/kubelet.kubeconfig wait --for=condition=Ready node/f2-2 --timeout=1s
+      start_period: 180s
+      start_interval: 1s
+    networks:
+      f2-mail:
+        ipv4_address: 172.30.25.11
+        interface_name: mail0
+      f2-admin:
+        ipv4_address: 172.30.43.11
+        interface_name: admin0
+        gw_priority: 1
+    volumes:
+      - node-2-data:/var/lib/rancher/k3s
+      - node-2-volumes:/var/lib/f2
+      - node-2-password:/etc/rancher/node
+      - join-token:/join-token:ro
+      - ./k3s-agent-config.yaml:/etc/rancher/k3s/config.yaml:ro
       - ./firewall.sh:/etc/f2/firewall.sh:ro
       - ./start-node.sh:/etc/f2/start-node.sh:ro
 
@@ -124,6 +171,8 @@ services:
     volumes:
       - ../../tests/acceptance:/tests
       - ../../admin-ui/static:/admin-ui/static:ro
+      # lib/servers.ts calls it.
+      - ./server.sh:/etc/f2/server.sh:ro
       - kubeconfig:/kubeconfig:ro
       # Full rights on this machine: only for the local test system. It sends mail from the clients and causes faults.
       - /var/run/docker.sock:/var/run/docker.sock

@@ -1,7 +1,9 @@
 {{- $labels := include "f2.labels" . }}
-{{- $proxies := list
-  (dict "name" "mail" "address" .Values.addresses.mail "port" 25)
-  (dict "name" "admin" "address" .Values.addresses.admin "port" 443) }}
+{{- $mailServers := include "f2.mailServers" . | fromJsonArray }}
+{{- $proxies := list (dict "name" "admin" "address" (required "Set addresses.admin" .Values.addresses.admin) "port" 443) }}
+{{- range $number, $server := $mailServers }}
+{{- $proxies = append $proxies (dict "name" (printf "mail-%d" $number) "address" .address "port" 25 "server" .name) }}
+{{- end }}
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
@@ -20,11 +22,20 @@ metadata:
 spec:
   # The default format of Envoy without its time, which is not in the format of RFC 3339. Kubernetes writes the time before each line.
   extraArgs: ["--log-format", "[%t][%l][%n] [%g:%#] %v"]
+  {{- if .server }}
+  # By default, the proxy sends to the pods directly, and ignores internalTrafficPolicy of the Service.
+  routingType: Service
+  {{- end }}
   provider:
     type: Kubernetes
     kubernetes:
       envoyService: { type: ClusterIP }
       envoyDaemonSet:
+        {{- with .server }}
+        pod:
+          nodeSelector: { kubernetes.io/hostname: {{ . | quote }} }
+          tolerations: {{- include "f2.mailTolerations" $ | nindent 12 }}
+        {{- end }}
         container:
           image: {{ $.Values.envoyProxy.image }}
           resources: { requests: { cpu: 20m, memory: 64Mi } }
@@ -43,7 +54,7 @@ spec:
                           protocol: TCP
                           containerPort: {{ add 10000 .port }}
                           hostPort: {{ .port }}
-                          hostIP: {{ required "Set addresses.mail and addresses.admin" .address | quote }}
+                          hostIP: {{ .address | quote }}
   {{- if eq .name "admin" }}
   # The same limits as for port 443, see the ClientTrafficPolicy. They are for the parts with a BackendTLSPolicy.
   backendTLS: { minVersion: "1.2", maxVersion: "1.3", ecdhCurves: [X25519MLKEM768, P-384] }
@@ -71,17 +82,19 @@ spec:
               errorId: "%RESP(X-REQUEST-ID)%"
   {{- end }}
 {{- end }}
+{{- range $number, $server := $mailServers }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
-  name: mail
+  name: mail-{{ $number }}
   labels: {{- $labels | nindent 4 }}
 spec:
   gatewayClassName: scrollout-f2
-  infrastructure: { parametersRef: { group: gateway.envoyproxy.io, kind: EnvoyProxy, name: mail } }
+  infrastructure: { parametersRef: { group: gateway.envoyproxy.io, kind: EnvoyProxy, name: mail-{{ $number }} } }
   listeners:
     - { name: smtp, port: 25, protocol: TCP, allowedRoutes: { kinds: [{ kind: TCPRoute }] } }
+{{- end }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway

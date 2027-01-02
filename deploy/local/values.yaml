@@ -1,6 +1,5 @@
 # Values of the local test system.
 addresses:
-  mail: 172.30.25.10
   admin: 172.30.43.10
 
 hosts:
@@ -9,7 +8,7 @@ hosts:
   api: api.f2.test
   login: login.f2.test
 
-mailServers: [f2]
+mailServers: [{ name: f2, address: 172.30.25.10 }]
 
 postgresql:
   server: f2
